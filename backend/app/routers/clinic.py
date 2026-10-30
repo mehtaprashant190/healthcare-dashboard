@@ -1,0 +1,701 @@
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from app.models.patient import PatientRegistrationRequest, RiskFactors, VitalSigns
+from app.routers.auth import get_current_user, require_roles
+from app.services.clinic_service import (
+    assigned_to_encounter, audit_read, available_doctors, create_patient_profile, encounter_wait_estimate,
+    get_patient, patient_for_user, serialize_encounter, serialize_order, wait_estimates,
+)
+from app.services.secure_store import (
+    audit, connect, decrypt_json, encrypt_json, encrypt_text, utc_now,
+)
+from app.services.triage_ai import AITriageEngine
+
+router = APIRouter(prefix="/api/clinic", tags=["Patient Care Workspace"])
+ACTIVE_ENCOUNTERS = ("waiting", "attended", "in_consultation")
+
+
+class IntakeRequest(BaseModel):
+    symptoms: list[str] = Field(min_length=1, max_length=25)
+    vitals: VitalSigns
+    risk_factors: RiskFactors = Field(default_factory=RiskFactors)
+    chief_complaint: str = Field(min_length=3, max_length=500)
+    medical_history: str = Field(default="", max_length=5000)
+    allergies: list[str] = Field(default_factory=list, max_length=30)
+    current_medications: list[str] = Field(default_factory=list, max_length=50)
+    requested_doctor_id: str | None = None
+    patient_or_carer_concern: bool = False
+
+
+class ClinicalRecordRequest(BaseModel):
+    record_type: str = Field(pattern="^(assessment|progress_note|discharge|history|other)$")
+    body: dict = Field(min_length=1)
+    encounter_id: str | None = None
+
+
+class OrderRequest(BaseModel):
+    kind: str = Field(pattern="^(test|medication|advice)$")
+    details: dict = Field(min_length=1)
+    encounter_id: str
+
+
+class CompleteOrderRequest(BaseModel):
+    status: str = Field(pattern="^(completed|dispensed|cancelled)$")
+    result: dict | None = None
+
+
+class PriorityRequest(BaseModel):
+    priority_score: float = Field(ge=0, le=100)
+    reason: str = Field(min_length=8, max_length=1000)
+
+
+class EncounterTriageStatusRequest(BaseModel):
+    status: str | None = None
+    triage_status: str | None = None
+    esi_level: int | None = Field(None, ge=1, le=5)
+    priority_score: float | None = Field(None, ge=0, le=100)
+    reason: str | None = Field(None, max_length=1000)
+
+
+class AssignDoctorRequest(BaseModel):
+    doctor_id: str
+    reason: str = Field(min_length=5, max_length=500)
+
+
+class FeeRequest(BaseModel):
+    amount_minor: int = Field(ge=0, le=100000000)
+    currency: str = Field(pattern="^[A-Z]{3}$")
+
+
+class PaymentMarkRequest(BaseModel):
+    status: str = Field(pattern="^(paid|waived|refunded)$")
+    note: str = Field(default="", max_length=500)
+
+
+class ObservationRequest(BaseModel):
+    vitals: VitalSigns
+
+
+class ProviderStatusRequest(BaseModel):
+    status: str = Field(pattern="^(available|on_break|off_duty)$")
+
+
+@router.get("/doctors")
+def list_doctors(user: dict = Depends(get_current_user)):
+    with connect() as db:
+        return available_doctors(db)
+
+
+@router.get("/queues")
+def list_doctor_queues(user: dict = Depends(get_current_user)):
+    if user["role"] not in {"patient", "doctor", "nurse", "reception", "admin"}:
+        raise HTTPException(status_code=403, detail="Queue view is not available to this role")
+    with connect() as db:
+        return wait_estimates(db)
+
+
+@router.get("/catalogs")
+def order_catalogs(user: dict = Depends(require_roles("doctor", "nurse"))):
+    return {
+        "tests": [
+            {"code": "cbc", "name": "Complete blood count"},
+            {"code": "cmp", "name": "Comprehensive metabolic panel"},
+            {"code": "urinalysis", "name": "Urinalysis"},
+            {"code": "ecg", "name": "12-lead ECG"},
+            {"code": "chest_xray", "name": "Chest radiograph"},
+            {"code": "glucose", "name": "Point-of-care glucose"},
+            {"code": "troponin", "name": "Cardiac troponin"},
+            {"code": "viral_panel", "name": "Respiratory viral panel"},
+        ],
+        "medication_order_fields": ["medicine", "dose", "route", "frequency", "duration", "quantity", "pharmacy_notes"],
+        "note": "Templates are clinician-entered order aids, not automatic test or medication recommendations. Verify allergies, interactions, age, pregnancy, local formulary, and scope before signing.",
+    }
+
+
+@router.post("/recommend")
+def recommend_care(payload: IntakeRequest, user: dict = Depends(require_roles("patient"))):
+    with connect() as db:
+        patient = patient_for_user(db, user["id"])
+        if not patient:
+            raise HTTPException(status_code=409, detail="Patient profile is missing")
+        consent = db.execute("SELECT granted FROM privacy_consents WHERE user_id=? AND purpose='care_processing' ORDER BY created_at DESC LIMIT 1", (user["id"],)).fetchone()
+        if not consent or not consent["granted"]:
+            raise HTTPException(status_code=403, detail="Current care-processing consent is required to submit an encounter")
+        profile = decrypt_json(patient["profile_cipher"])
+        if profile.get("age") is None:
+            raise HTTPException(status_code=422, detail="Add age in your profile before triage")
+        request = PatientRegistrationRequest(
+            name=profile.get("full_name", "Patient"), age=profile["age"], age_months=profile.get("age_months"), gender=profile.get("gender") or "Other",
+            chief_complaint=payload.chief_complaint, symptoms=payload.symptoms,
+            vitals=payload.vitals, risk_factors=payload.risk_factors, patient_or_carer_concern=payload.patient_or_carer_concern,
+        )
+        triage = AITriageEngine.assess_patient(request).model_dump(mode="json")
+        doctors = available_doctors(db)
+        candidates = set(value.casefold() for value in triage["recommended_specialties"])
+        triage["available_doctors"] = [doctor for doctor in doctors
+            if any(doctor["specialty"].casefold() in option or option in doctor["specialty"].casefold() for option in candidates)]
+        return {"triage": triage, "doctors": triage["available_doctors"]}
+
+
+@router.post("/intake", status_code=201)
+def submit_intake(payload: IntakeRequest, user: dict = Depends(require_roles("patient"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        patient = patient_for_user(db, user["id"])
+        if not patient:
+            raise HTTPException(status_code=409, detail="Patient profile is missing")
+        consent = db.execute("SELECT granted FROM privacy_consents WHERE user_id=? AND purpose='care_processing' ORDER BY created_at DESC LIMIT 1", (user["id"],)).fetchone()
+        if not consent or not consent["granted"]:
+            raise HTTPException(status_code=403, detail="Current care-processing consent is required to submit an encounter")
+        profile = decrypt_json(patient["profile_cipher"])
+        if profile.get("age") is None:
+            raise HTTPException(status_code=422, detail="Add age in your profile before submitting symptoms")
+        doctors = {d["id"]: d for d in available_doctors(db)}
+        if payload.requested_doctor_id and payload.requested_doctor_id not in doctors:
+            raise HTTPException(status_code=422, detail="Selected doctor is not an active provider")
+        request = PatientRegistrationRequest(
+            name=profile.get("full_name", "Patient"), age=profile["age"], age_months=profile.get("age_months"), gender=profile.get("gender") or "Other",
+            chief_complaint=payload.chief_complaint, symptoms=payload.symptoms,
+            vitals=payload.vitals, risk_factors=payload.risk_factors, patient_or_carer_concern=payload.patient_or_carer_concern,
+        )
+        triage = AITriageEngine.assess_patient(request).model_dump(mode="json")
+        doctor_options = available_doctors(db)
+        recommended = [value.casefold() for value in triage["recommended_specialties"]]
+        triage["available_doctors"] = [doctor for doctor in doctor_options
+            if any(doctor["specialty"].casefold() in option or option in doctor["specialty"].casefold() for option in recommended)]
+        recommended_doctors = triage["available_doctors"]
+        selected_doctor = doctors.get(payload.requested_doctor_id) if payload.requested_doctor_id else next(
+            (doctor for doctor in recommended_doctors if doctor["status"] == "available"),
+            recommended_doctors[0] if recommended_doctors else None,
+        )
+        if selected_doctor:
+            specialty = selected_doctor["specialty"]
+        else:
+            specialty = triage["recommended_specialty"]
+        encounter_id = str(uuid4())
+        priority = float(triage["priority_score"])
+        db.execute("""INSERT INTO encounters(id,patient_id,requested_doctor_id,selected_specialty,status,esi_level,
+                      priority_score,queue_priority,created_at,updated_at,symptoms_cipher,vitals_cipher,triage_cipher)
+                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   (encounter_id, patient["id"], selected_doctor["id"] if selected_doctor else None, specialty, "waiting",
+                    triage["esi_level"], priority, priority, now, now,
+                    encrypt_json({"chief_complaint": payload.chief_complaint, "symptoms": payload.symptoms,
+                                 "medical_history": payload.medical_history, "allergies": payload.allergies,
+                                 "current_medications": payload.current_medications,
+                                 "patient_or_carer_concern": payload.patient_or_carer_concern,
+                                 "risk_factors": payload.risk_factors.model_dump()}),
+                    encrypt_json(payload.vitals.model_dump()), encrypt_json(triage)))
+        db.execute("INSERT INTO clinical_records(id,patient_id,encounter_id,author_id,record_type,body_cipher,created_at) VALUES(?,?,?,?,?,?,?)",
+                   (str(uuid4()), patient["id"], encounter_id, user["id"], "patient_intake",
+                    encrypt_json({"medical_history": payload.medical_history, "allergies": payload.allergies,
+                                  "current_medications": payload.current_medications,
+                                  "chief_complaint": payload.chief_complaint, "symptoms": payload.symptoms,
+                                  "patient_or_carer_concern": payload.patient_or_carer_concern}), now))
+        audit(db, user["id"], user["role"], "patient.intake", "encounter", encounter_id)
+        fee = db.execute("SELECT value_cipher FROM settings WHERE key='visit_fee'").fetchone()
+        return {"encounter": serialize_encounter(db, db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone(), include_clinical=True),
+                "triage": triage, "fee_configured": bool(fee)}
+
+
+@router.get("/my/encounters")
+def my_encounters(user: dict = Depends(require_roles("patient"))):
+    with connect() as db:
+        patient = patient_for_user(db, user["id"])
+        if not patient:
+            return []
+        rows = db.execute("SELECT * FROM encounters WHERE patient_id=? ORDER BY created_at DESC", (patient["id"],)).fetchall()
+        provider_estimates = {doctor["id"]: doctor for doctor in wait_estimates(db)}
+        results = []
+        for row in rows:
+            item = serialize_encounter(db, row, include_clinical=True)
+            item["patients_ahead"], item["estimated_wait_min"] = encounter_wait_estimate(db, row)
+            doctor_id = row["assigned_doctor_id"] or row["requested_doctor_id"]
+            provider = provider_estimates.get(doctor_id)
+            item["provider_status"] = provider["status"] if provider else None
+            results.append(item)
+        return results
+
+
+@router.get("/my/export")
+def export_my_records(user: dict = Depends(require_roles("patient"))):
+    with connect() as db:
+        patient = patient_for_user(db, user["id"])
+        if not patient:
+            raise HTTPException(status_code=404, detail="Patient profile not found")
+        records = db.execute("SELECT * FROM clinical_records WHERE patient_id=? ORDER BY created_at", (patient["id"],)).fetchall()
+        encounters = db.execute("SELECT * FROM encounters WHERE patient_id=? ORDER BY created_at", (patient["id"],)).fetchall()
+        observations = db.execute("SELECT * FROM vital_observations WHERE patient_id=? ORDER BY created_at", (patient["id"],)).fetchall()
+        orders = db.execute("SELECT * FROM orders WHERE patient_id=? ORDER BY created_at", (patient["id"],)).fetchall()
+        payments = db.execute("SELECT * FROM payments WHERE patient_id=? ORDER BY created_at", (patient["id"],)).fetchall()
+        audit(db, user["id"], user["role"], "patient.export", "patient", patient["id"])
+        return {
+            "patient_number": patient["patient_number"], "profile": decrypt_json(patient["profile_cipher"]),
+            "records": [{"id": r["id"], "type": r["record_type"], "body": decrypt_json(r["body_cipher"]), "created_at": r["created_at"]} for r in records],
+            "encounters": [serialize_encounter(db, r, include_clinical=True) for r in encounters],
+            "observations": [{"id": r["id"], "vitals": decrypt_json(r["vitals_cipher"]), "news2": r["news2"], "created_at": r["created_at"]} for r in observations],
+            "orders": [serialize_order(r) for r in orders],
+            "payments": [{"id": r["id"], "amount_minor": r["amount_minor"], "currency": r["currency"], "status": r["status"], "created_at": r["created_at"]} for r in payments],
+        }
+
+
+@router.get("/queue")
+def staff_queue(user: dict = Depends(require_roles("doctor", "nurse", "reception", "admin"))):
+    with connect() as db:
+        sql = "SELECT * FROM encounters WHERE status IN ('waiting','attended','in_consultation')"
+        values: tuple = ()
+        if user["role"] == "doctor":
+            doctor = next((item for item in available_doctors(db) if item["id"] == user["id"]), None)
+            specialty = doctor["specialty"] if doctor else ""
+            sql += " AND (requested_doctor_id=? OR assigned_doctor_id=? OR (requested_doctor_id IS NULL AND assigned_doctor_id IS NULL AND lower(selected_specialty)=lower(?)))"
+            values = (user["id"], user["id"], specialty)
+        rows = db.execute(sql + " ORDER BY queue_priority DESC,created_at", values).fetchall()
+        result = []
+        for row in rows:
+            item = serialize_encounter(db, row, include_clinical=user["role"] in {"doctor", "nurse"})
+            profile = db.execute("SELECT profile_cipher FROM patients WHERE id=?", (row["patient_id"],)).fetchone()
+            item["patient"] = decrypt_json(profile["profile_cipher"]) if profile and user["role"] in {"doctor", "nurse"} else {"patient_number": item["patient_number"]}
+            item["patients_ahead"], item["estimated_wait_min"] = encounter_wait_estimate(db, row)
+            result.append(item)
+        audit(db, user["id"], user["role"], "queue.read", "queue")
+        return result
+
+
+@router.get("/encounters/{encounter_id}")
+def get_encounter(encounter_id: str, user: dict = Depends(get_current_user)):
+    with connect() as db:
+        row = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if user["role"] == "patient":
+            patient = patient_for_user(db, user["id"])
+            if not patient or row["patient_id"] != patient["id"]:
+                raise HTTPException(status_code=404, detail="Encounter not found")
+        elif user["role"] in {"doctor", "nurse"}:
+            if user["role"] == "doctor" and not assigned_to_encounter(db, user, row):
+                raise HTTPException(status_code=403, detail="This encounter is not assigned to your care team")
+        else:
+            raise HTTPException(status_code=403, detail="This role cannot read encounter details")
+        audit_read(db, user, "encounter", encounter_id)
+        return serialize_encounter(db, row, include_clinical=True)
+
+
+@router.post("/encounters/{encounter_id}/claim")
+def claim_encounter(encounter_id: str, user: dict = Depends(require_roles("doctor"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        row = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if row["requested_doctor_id"] and row["requested_doctor_id"] != user["id"]:
+            raise HTTPException(status_code=403, detail="Patient selected a different doctor")
+        if row["assigned_doctor_id"] and row["assigned_doctor_id"] != user["id"]:
+            raise HTTPException(status_code=409, detail="Another doctor already owns this encounter")
+        if not row["requested_doctor_id"] and not row["assigned_doctor_id"]:
+            doctor = next((item for item in available_doctors(db) if item["id"] == user["id"]), None)
+            specialty = doctor["specialty"] if doctor else ""
+            if row["selected_specialty"] and row["selected_specialty"].casefold() != specialty.casefold():
+                raise HTTPException(status_code=403, detail="This unassigned encounter is routed to a different specialty")
+        db.execute("UPDATE encounters SET assigned_doctor_id=?,updated_at=? WHERE id=?", (user["id"], now, encounter_id))
+        audit(db, user["id"], user["role"], "encounter.claim", "encounter", encounter_id)
+        updated = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        return serialize_encounter(db, updated, include_clinical=True)
+
+
+@router.post("/encounters/{encounter_id}/attend")
+def mark_attended(encounter_id: str, user: dict = Depends(require_roles("doctor", "nurse"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        row = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if user["role"] == "doctor" and not assigned_to_encounter(db, user, row):
+            raise HTTPException(status_code=403, detail="This encounter is not assigned to you")
+        db.execute("UPDATE encounters SET status='attended',attended_at=?,updated_at=? WHERE id=?", (now, now, encounter_id))
+        audit(db, user["id"], user["role"], "encounter.attend", "encounter", encounter_id)
+        return {"id": encounter_id, "status": "attended", "attended_at": now}
+
+
+@router.post("/encounters/{encounter_id}/no-show")
+def mark_no_show(encounter_id: str, user: dict = Depends(require_roles("doctor", "reception"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        row = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if user["role"] == "doctor" and not assigned_to_encounter(db, user, row):
+            raise HTTPException(status_code=403, detail="This encounter is not assigned to you")
+        db.execute("UPDATE encounters SET status='no_show',updated_at=? WHERE id=?", (now, encounter_id))
+        audit(db, user["id"], user["role"], "encounter.no_show", "encounter", encounter_id)
+    return {"id": encounter_id, "status": "no_show", "updated_at": now}
+
+
+@router.post("/encounters/{encounter_id}/complete")
+def complete_encounter(encounter_id: str, user: dict = Depends(require_roles("doctor", "nurse"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        row = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if user["role"] == "doctor" and not assigned_to_encounter(db, user, row):
+            raise HTTPException(status_code=403, detail="This encounter is not assigned to you")
+        db.execute("UPDATE encounters SET status='completed',updated_at=? WHERE id=?", (now, encounter_id))
+        audit(db, user["id"], user["role"], "encounter.complete", "encounter", encounter_id)
+    return {"id": encounter_id, "status": "completed", "updated_at": now}
+
+
+@router.post("/encounters/{encounter_id}/priority")
+def prioritize_encounter(encounter_id: str, payload: PriorityRequest, user: dict = Depends(require_roles("admin"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        row = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        db.execute("UPDATE encounters SET queue_priority=?,updated_at=?,override_reason_cipher=? WHERE id=?",
+                   (payload.priority_score, now, encrypt_text(payload.reason), encounter_id))
+        audit(db, user["id"], user["role"], "encounter.priority_override", "encounter", encounter_id)
+        return {"id": encounter_id, "queue_priority": payload.priority_score, "updated_at": now}
+
+
+@router.post("/encounters/{encounter_id}/triage-status")
+@router.patch("/encounters/{encounter_id}/triage-status")
+@router.put("/encounters/{encounter_id}/triage-status")
+def update_encounter_triage_status(encounter_id: str, payload: EncounterTriageStatusRequest, user: dict = Depends(require_roles("doctor", "nurse", "admin", "reception"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        row = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+
+        updates = ["updated_at=?"]
+        params = [now]
+
+        new_status = payload.status or payload.triage_status
+        if new_status:
+            updates.append("status=?")
+            params.append(new_status)
+
+        if payload.esi_level is not None:
+            updates.append("esi_level=?")
+            params.append(payload.esi_level)
+
+        if payload.priority_score is not None:
+            updates.append("priority_score=?")
+            updates.append("queue_priority=?")
+            params.extend([payload.priority_score, payload.priority_score])
+
+        if payload.reason:
+            updates.append("override_reason_cipher=?")
+            params.append(encrypt_text(payload.reason))
+
+        params.append(encounter_id)
+        query = f"UPDATE encounters SET {', '.join(updates)} WHERE id=?"
+        db.execute(query, tuple(params))
+        audit(db, user["id"], user["role"], "encounter.triage_status_update", "encounter", encounter_id)
+        updated = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        return serialize_encounter(db, updated, include_clinical=False)
+
+
+@router.post("/encounters/{encounter_id}/assign")
+def assign_doctor(encounter_id: str, payload: AssignDoctorRequest, user: dict = Depends(require_roles("admin"))):
+    with connect() as db:
+        doctor = db.execute("SELECT 1 FROM users WHERE id=? AND role='doctor' AND status='active'", (payload.doctor_id,)).fetchone()
+        row = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if not doctor:
+            raise HTTPException(status_code=422, detail="Selected doctor is not active")
+        db.execute("UPDATE encounters SET assigned_doctor_id=?,updated_at=?,override_reason_cipher=? WHERE id=?",
+                   (payload.doctor_id, utc_now().isoformat(), encrypt_text(payload.reason), encounter_id))
+        audit(db, user["id"], user["role"], "encounter.doctor_override", "encounter", encounter_id)
+        return serialize_encounter(db, db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone(), include_clinical=False)
+
+
+@router.get("/patients/{patient_id}/history")
+def patient_history(patient_id: str, user: dict = Depends(get_current_user)):
+    with connect() as db:
+        patient = get_patient(db, patient_id)
+        if not patient:
+            raise HTTPException(status_code=404, detail="Patient not found")
+        if user["role"] == "patient":
+            own = patient_for_user(db, user["id"])
+            if not own or own["id"] != patient_id:
+                raise HTTPException(status_code=404, detail="Patient not found")
+        elif user["role"] == "doctor":
+            access = db.execute("SELECT 1 FROM encounters WHERE patient_id=? AND (requested_doctor_id=? OR assigned_doctor_id=?) LIMIT 1", (patient_id, user["id"], user["id"])).fetchone()
+            if not access:
+                raise HTTPException(status_code=403, detail="You need an encounter assignment to view this history")
+        elif user["role"] != "nurse":
+            raise HTTPException(status_code=403, detail="This role cannot view medical history")
+        records = db.execute("SELECT * FROM clinical_records WHERE patient_id=? ORDER BY created_at DESC", (patient_id,)).fetchall()
+        encounters = db.execute("SELECT * FROM encounters WHERE patient_id=? ORDER BY created_at DESC", (patient_id,)).fetchall()
+        orders = db.execute("SELECT * FROM orders WHERE patient_id=? ORDER BY created_at DESC", (patient_id,)).fetchall()
+        observations = db.execute("SELECT * FROM vital_observations WHERE patient_id=? ORDER BY created_at DESC LIMIT 100", (patient_id,)).fetchall()
+        audit_read(db, user, "patient_history", patient_id)
+        return {
+            "patient_number": patient["patient_number"], "profile": decrypt_json(patient["profile_cipher"]),
+            "records": [{"id": r["id"], "encounter_id": r["encounter_id"], "author_id": r["author_id"],
+                         "type": r["record_type"], "body": decrypt_json(r["body_cipher"]), "created_at": r["created_at"]} for r in records],
+            "encounters": [serialize_encounter(db, r, include_clinical=True) for r in encounters],
+            "orders": [serialize_order(r) for r in orders],
+            "observations": [{"id": r["id"], "vitals": decrypt_json(r["vitals_cipher"]), "news2": r["news2"],
+                              "alert_level": r["alert_level"], "created_at": r["created_at"]} for r in observations],
+        }
+
+
+@router.post("/patients/{patient_id}/records", status_code=201)
+def add_clinical_record(patient_id: str, payload: ClinicalRecordRequest, user: dict = Depends(require_roles("doctor"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        patient = get_patient(db, patient_id)
+        if not patient:
+            raise HTTPException(status_code=404, detail="Patient not found")
+        if not db.execute("SELECT 1 FROM encounters WHERE patient_id=? AND (requested_doctor_id=? OR assigned_doctor_id=?)", (patient_id, user["id"], user["id"])).fetchone():
+            raise HTTPException(status_code=403, detail="You need an encounter assignment to write this record")
+        if payload.encounter_id:
+            encounter = db.execute("SELECT patient_id,requested_doctor_id,assigned_doctor_id FROM encounters WHERE id=?", (payload.encounter_id,)).fetchone()
+            if not encounter or encounter["patient_id"] != patient_id or user["id"] not in {encounter["requested_doctor_id"], encounter["assigned_doctor_id"]}:
+                raise HTTPException(status_code=422, detail="The selected encounter does not belong to this patient or care assignment")
+        record_id = str(uuid4())
+        db.execute("INSERT INTO clinical_records(id,patient_id,encounter_id,author_id,record_type,body_cipher,created_at) VALUES(?,?,?,?,?,?,?)",
+                   (record_id, patient_id, payload.encounter_id, user["id"], payload.record_type, encrypt_json(payload.body), now))
+        audit(db, user["id"], user["role"], "clinical_record.create", "clinical_record", record_id)
+        return {"id": record_id, "record_type": payload.record_type, "created_at": now}
+
+
+@router.post("/encounters/{encounter_id}/orders", status_code=201)
+def add_order(encounter_id: str, payload: OrderRequest, user: dict = Depends(require_roles("doctor"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        encounter = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not encounter:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if not assigned_to_encounter(db, user, encounter):
+            raise HTTPException(status_code=403, detail="Claim or be assigned this encounter before ordering")
+        if payload.kind == "medication" and not payload.details.get("medicine"):
+            raise HTTPException(status_code=422, detail="A medicine name is required")
+        if payload.kind == "test" and not payload.details.get("test"):
+            raise HTTPException(status_code=422, detail="A test name is required")
+        order_id = str(uuid4())
+        db.execute("INSERT INTO orders(id,patient_id,encounter_id,ordered_by,kind,order_cipher,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                   (order_id, encounter["patient_id"], encounter_id, user["id"], payload.kind,
+                    encrypt_json(payload.details), "requested", now))
+        audit(db, user["id"], user["role"], f"order.{payload.kind}.create", "order", order_id)
+        return {"id": order_id, "kind": payload.kind, "status": "requested", "created_at": now}
+
+
+@router.get("/orders")
+def work_orders(user: dict = Depends(get_current_user), kind: str | None = Query(default=None, pattern="^(test|medication|advice)$")):
+    role_kind = {"lab": "test", "pharmacy": "medication"}.get(user["role"])
+    if role_kind and kind and kind != role_kind:
+        raise HTTPException(status_code=403, detail="This worklist is not available to your role")
+    if user["role"] not in {"doctor", "nurse", "lab", "pharmacy", "admin", "patient"}:
+        raise HTTPException(status_code=403, detail="Orders are not available to this role")
+    selected_kind = role_kind or kind
+    with connect() as db:
+        if user["role"] == "patient":
+            patient = patient_for_user(db, user["id"])
+            rows = db.execute("SELECT o.*,p.patient_number FROM orders o JOIN patients p ON p.id=o.patient_id WHERE o.patient_id=? ORDER BY o.created_at DESC", (patient["id"],)).fetchall() if patient else []
+        elif user["role"] == "doctor":
+            rows = db.execute("""SELECT o.*,p.patient_number FROM orders o JOIN encounters e ON e.id=o.encounter_id JOIN patients p ON p.id=o.patient_id
+                                WHERE (e.requested_doctor_id=? OR e.assigned_doctor_id=?)
+                                ORDER BY o.created_at DESC LIMIT 300""", (user["id"], user["id"])).fetchall()
+            if selected_kind:
+                rows = [row for row in rows if row["kind"] == selected_kind]
+        elif role_kind:
+            rows = db.execute("SELECT o.*,p.patient_number FROM orders o JOIN patients p ON p.id=o.patient_id WHERE o.kind=? AND o.status='requested' ORDER BY o.created_at", (role_kind,)).fetchall()
+        elif selected_kind:
+            rows = db.execute("SELECT o.*,p.patient_number FROM orders o JOIN patients p ON p.id=o.patient_id WHERE o.kind=? ORDER BY o.created_at", (selected_kind,)).fetchall()
+        else:
+            rows = db.execute("SELECT o.*,p.patient_number FROM orders o JOIN patients p ON p.id=o.patient_id ORDER BY o.created_at DESC LIMIT 300").fetchall()
+        for row in rows:
+            audit(db, user["id"], user["role"], "orders.read", "order", row["id"])
+        return [serialize_order(row) for row in rows]
+
+
+@router.post("/orders/{order_id}/complete")
+def complete_order(order_id: str, payload: CompleteOrderRequest, user: dict = Depends(require_roles("lab", "pharmacy"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        row = db.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        expected_kind = "test" if user["role"] == "lab" else "medication"
+        if not row or row["kind"] != expected_kind:
+            raise HTTPException(status_code=404, detail="Work order not found")
+        if payload.status == "completed" and expected_kind != "test":
+            raise HTTPException(status_code=422, detail="Use dispensed for medication orders")
+        if payload.status == "dispensed" and expected_kind != "medication":
+            raise HTTPException(status_code=422, detail="Use completed for test orders")
+        if row["status"] != "requested":
+            raise HTTPException(status_code=409, detail="Only requested orders can be completed")
+        db.execute("UPDATE orders SET status=?,completed_by=?,completed_at=?,result_cipher=? WHERE id=?",
+                   (payload.status, user["id"], now, encrypt_json(payload.result) if payload.result else None, order_id))
+        audit(db, user["id"], user["role"], f"order.{payload.status}", "order", order_id)
+    return {"id": order_id, "status": payload.status, "completed_at": now}
+
+
+@router.post("/encounters/{encounter_id}/observations", status_code=201)
+def add_observation(encounter_id: str, payload: ObservationRequest, user: dict = Depends(require_roles("doctor", "nurse"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        encounter = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not encounter:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if user["role"] == "doctor" and not assigned_to_encounter(db, user, encounter):
+            raise HTTPException(status_code=403, detail="This encounter is not assigned to you")
+        history = decrypt_json(encounter["symptoms_cipher"])
+        profile = decrypt_json(db.execute("SELECT profile_cipher FROM patients WHERE id=?", (encounter["patient_id"],)).fetchone()["profile_cipher"])
+        risk = RiskFactors(**history.get("risk_factors", {}))
+        news2_applicable = (profile.get("age") or 0) >= 16 and not risk.pregnancy
+        score = AITriageEngine.calculate_news2(payload.vitals) if news2_applicable else None
+        previous = db.execute("SELECT news2 FROM vital_observations WHERE encounter_id=? ORDER BY created_at DESC LIMIT 1", (encounter_id,)).fetchone()
+        if not news2_applicable:
+            alert_level, summary = "review", "Age-specific or maternal observation pathway: clinician review required."
+        elif score >= 7:
+            alert_level, summary = "emergency", "NEWS2 reached the emergency response threshold; follow local escalation policy."
+        elif score >= 5 or (previous and previous["news2"] is not None and score - previous["news2"] >= 2):
+            alert_level, summary = "urgent", "NEWS2 is elevated or has risen; prompt clinician review and repeat observations."
+        else:
+            alert_level, summary = "routine", "Observation recorded; continue the locally prescribed monitoring schedule."
+        observation_id = str(uuid4())
+        db.execute("INSERT INTO vital_observations(id,patient_id,encounter_id,observed_by,vitals_cipher,news2,alert_level,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                   (observation_id, encounter["patient_id"], encounter_id, user["id"], encrypt_json(payload.vitals.model_dump()), score, alert_level, now))
+        if alert_level in {"urgent", "emergency", "review"}:
+            alert_id = str(uuid4())
+            db.execute("INSERT INTO alerts(id,patient_id,encounter_id,kind,level,summary,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                       (alert_id, encounter["patient_id"], encounter_id, "vital_trend", alert_level, summary, "open", now))
+        audit(db, user["id"], user["role"], "vitals.record", "observation", observation_id)
+        return {"id": observation_id, "news2": score, "news2_applicable": news2_applicable,
+                "alert_level": alert_level, "summary": summary, "created_at": now}
+
+
+@router.get("/alerts")
+def list_alerts(user: dict = Depends(require_roles("doctor", "nurse", "admin"))):
+    with connect() as db:
+        if user["role"] == "doctor":
+            rows = db.execute("""SELECT a.* FROM alerts a JOIN encounters e ON e.id=a.encounter_id
+                               WHERE a.status='open' AND (e.requested_doctor_id=? OR e.assigned_doctor_id=?) ORDER BY a.created_at DESC""", (user["id"], user["id"])).fetchall()
+        else:
+            rows = db.execute("SELECT * FROM alerts WHERE status='open' ORDER BY created_at DESC LIMIT 300").fetchall()
+        for row in rows:
+            audit(db, user["id"], user["role"], "alert.read", "alert", row["id"])
+        return [{"id": r["id"], "encounter_id": r["encounter_id"], "kind": r["kind"], "level": r["level"],
+                 "summary": r["summary"], "status": r["status"], "created_at": r["created_at"]} for r in rows]
+
+
+@router.post("/alerts/{alert_id}/acknowledge")
+def acknowledge_alert(alert_id: str, user: dict = Depends(require_roles("doctor", "nurse", "admin"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        row = db.execute("SELECT * FROM alerts WHERE id=? AND status='open'", (alert_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Open alert not found")
+        if user["role"] == "doctor":
+            allowed = db.execute("SELECT 1 FROM encounters WHERE id=? AND (requested_doctor_id=? OR assigned_doctor_id=?)", (row["encounter_id"], user["id"], user["id"])).fetchone()
+            if not allowed:
+                raise HTTPException(status_code=403, detail="Alert is not assigned to your care team")
+        db.execute("UPDATE alerts SET status='acknowledged',acknowledged_by=?,acknowledged_at=? WHERE id=?", (user["id"], now, alert_id))
+        audit(db, user["id"], user["role"], "alert.acknowledge", "alert", alert_id)
+    return {"id": alert_id, "status": "acknowledged", "acknowledged_at": now}
+
+
+@router.get("/my/payments")
+def my_payments(user: dict = Depends(require_roles("patient"))):
+    with connect() as db:
+        patient = patient_for_user(db, user["id"])
+        rows = db.execute("SELECT * FROM payments WHERE patient_id=? ORDER BY created_at DESC", (patient["id"],)).fetchall() if patient else []
+        return [{"id": r["id"], "encounter_id": r["encounter_id"], "amount_minor": r["amount_minor"], "currency": r["currency"], "status": r["status"], "created_at": r["created_at"]} for r in rows]
+
+
+@router.post("/encounters/{encounter_id}/payments", status_code=201)
+def create_demo_payment(encounter_id: str, user: dict = Depends(require_roles("patient"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        patient = patient_for_user(db, user["id"])
+        encounter = db.execute("SELECT * FROM encounters WHERE id=?", (encounter_id,)).fetchone()
+        if not patient or not encounter or encounter["patient_id"] != patient["id"]:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        fee = db.execute("SELECT value_cipher FROM settings WHERE key='visit_fee'").fetchone()
+        if not fee:
+            raise HTTPException(status_code=409, detail="The clinic has not configured a fee")
+        existing = db.execute("SELECT id FROM payments WHERE encounter_id=? LIMIT 1", (encounter_id,)).fetchone()
+        if existing:
+            raise HTTPException(status_code=409, detail="A payment record already exists for this visit")
+        fee_config = decrypt_json(fee["value_cipher"])
+        payment_id = str(uuid4())
+        db.execute("INSERT INTO payments(id,patient_id,encounter_id,amount_minor,currency,status,created_at) VALUES(?,?,?,?,?,?,?)",
+                   (payment_id, patient["id"], encounter_id, fee_config["amount_minor"], fee_config["currency"], "demo_unpaid", now))
+        audit(db, user["id"], user["role"], "payment.demo_created", "payment", payment_id)
+        return {"id": payment_id, "amount_minor": fee_config["amount_minor"], "currency": fee_config["currency"],
+                "status": "demo_unpaid", "message": "Simulation only. No money was collected."}
+
+
+@router.get("/payments")
+def admin_payments(user: dict = Depends(require_roles("admin", "reception"))):
+    with connect() as db:
+        rows = db.execute("SELECT * FROM payments ORDER BY created_at DESC LIMIT 500").fetchall()
+        for row in rows:
+            audit(db, user["id"], user["role"], "payment.read", "payment", row["id"])
+        return [{"id": r["id"], "patient_id": r["patient_id"], "encounter_id": r["encounter_id"],
+                 "amount_minor": r["amount_minor"], "currency": r["currency"], "status": r["status"],
+                 "created_at": r["created_at"]} for r in rows]
+
+
+@router.post("/payments/{payment_id}/status")
+def update_payment(payment_id: str, payload: PaymentMarkRequest, user: dict = Depends(require_roles("admin", "reception"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        payment = db.execute("SELECT status FROM payments WHERE id=?", (payment_id,)).fetchone()
+        if not payment:
+            raise HTTPException(status_code=404, detail="Payment not found")
+        allowed_transition = ((payment["status"] == "demo_unpaid" and payload.status in {"paid", "waived"}) or
+                              (payment["status"] == "paid" and payload.status == "refunded"))
+        if not allowed_transition:
+            raise HTTPException(status_code=409, detail="This payment status transition is not allowed")
+        db.execute("UPDATE payments SET status=?,recorded_by=? WHERE id=?", (payload.status, user["id"], payment_id))
+        audit(db, user["id"], user["role"], f"payment.{payload.status}", "payment", payment_id)
+    return {"id": payment_id, "status": payload.status}
+
+
+@router.put("/settings/visit-fee")
+def set_visit_fee(payload: FeeRequest, user: dict = Depends(require_roles("admin"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        db.execute("INSERT INTO settings(key,value_cipher,updated_by,updated_at) VALUES('visit_fee',?,?,?) ON CONFLICT(key) DO UPDATE SET value_cipher=excluded.value_cipher,updated_by=excluded.updated_by,updated_at=excluded.updated_at",
+                   (encrypt_json({"amount_minor": payload.amount_minor, "currency": payload.currency}), user["id"], now))
+        audit(db, user["id"], user["role"], "settings.visit_fee.update", "setting", "visit_fee")
+    return {"amount_minor": payload.amount_minor, "currency": payload.currency}
+
+
+@router.get("/settings/visit-fee")
+def get_visit_fee(user: dict = Depends(get_current_user)):
+    with connect() as db:
+        row = db.execute("SELECT value_cipher FROM settings WHERE key='visit_fee'").fetchone()
+        if not row:
+            return {"configured": False}
+        config = decrypt_json(row["value_cipher"])
+        return {"configured": True, **config}
+
+
+@router.get("/admin/audit-events")
+def audit_events(limit: int = Query(default=100, ge=1, le=500), user: dict = Depends(require_roles("admin"))):
+    with connect() as db:
+        rows = db.execute("SELECT id,actor_id,actor_role,action,resource_type,resource_id,outcome,created_at FROM audit_events ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+        audit(db, user["id"], user["role"], "audit.read", "audit_events")
+        return [{key: row[key] for key in row.keys()} for row in rows]
+
+
+@router.put("/providers/me/status")
+def update_provider_status(payload: ProviderStatusRequest, user: dict = Depends(require_roles("doctor"))):
+    now = utc_now().isoformat()
+    with connect() as db:
+        db.execute("INSERT INTO provider_presence(user_id,status,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at",
+                   (user["id"], payload.status, now))
+        audit(db, user["id"], user["role"], "provider.status", "provider", user["id"])
+    return {"user_id": user["id"], "status": payload.status}
+

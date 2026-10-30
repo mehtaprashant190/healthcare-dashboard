@@ -1,0 +1,1424 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AegisHealth AI - Patient Queue & Resource Optimization</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Lucide Icons CDN -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            brand: {
+              50: '#eff6ff',
+              100: '#dbeafe',
+              500: '#3b82f6',
+              600: '#2563eb',
+              700: '#1d4ed8',
+            },
+            urgency: {
+              resuscitation: '#ef4444',
+              emergent: '#f97316',
+              urgent: '#eab308',
+              lessurgent: '#3b82f6',
+              nonurgent: '#10b981',
+            }
+          },
+          animation: {
+            'pulse-subtle': 'pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite',
+            'shimmer': 'shimmer 2s linear infinite',
+          },
+          keyframes: {
+            shimmer: {
+              '0%': { backgroundPosition: '-200% 0' },
+              '100%': { backgroundPosition: '200% 0' },
+            }
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    @keyframes pulse-ring {
+      0% { transform: scale(0.95); opacity: 0.8; }
+      50% { transform: scale(1.25); opacity: 0; }
+      100% { transform: scale(0.95); opacity: 0; }
+    }
+    .pulse-ring-emergency {
+      position: relative;
+    }
+    .pulse-ring-emergency::after {
+      content: '';
+      position: absolute;
+      inset: -4px;
+      border-radius: 9999px;
+      border: 2px solid #ef4444;
+      animation: pulse-ring 2s infinite ease-out;
+    }
+    /* Custom scrollbar */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #0f172a;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #334155;
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #475569;
+    }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 font-sans min-h-screen flex flex-col selection:bg-blue-600 selection:text-white">
+
+  <!-- ========================================================================= -->
+  <!-- 1. TOP NAVBAR -->
+  <!-- ========================================================================= -->
+  <header class="sticky top-0 z-40 bg-slate-900/90 backdrop-blur-md border-b border-slate-800 px-4 lg:px-8 py-3 transition-all">
+    <div class="max-w-[1720px] mx-auto flex items-center justify-between gap-4">
+      
+      <!-- Hospital Branding -->
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-tr from-blue-600 to-cyan-400 flex items-center justify-center shadow-lg shadow-blue-500/20 text-white font-bold text-xl">
+          <i data-lucide="activity" class="w-6 h-6"></i>
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="font-bold text-lg tracking-tight text-white flex items-center gap-1.5">
+              AegisHealth <span class="text-xs px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-400 font-mono font-medium border border-blue-500/30">AI Triage OS</span>
+            </h1>
+          </div>
+          <p class="text-xs text-slate-400">Emergency & Acute Resuscitation Center &bull; Level 1 Trauma</p>
+        </div>
+      </div>
+
+      <!-- Simulation Status & Live Connection Indicator -->
+      <div class="hidden md:flex items-center gap-3">
+        <!-- Live WebSocket Status -->
+        <div id="wsStatusBadge" class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-950/60 border border-emerald-800/60 text-emerald-400 text-xs font-medium">
+          <span class="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+          <span id="wsStatusText">Live Feed Active</span>
+        </div>
+
+        <!-- Simulation State Badge -->
+        <div id="simStateBadge" class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 text-xs font-mono">
+          <i data-lucide="cpu" class="w-3.5 h-3.5 text-blue-400"></i>
+          <span>SIM: <strong id="simStatusVal" class="text-emerald-400">RUNNING</strong></span>
+          <span class="text-slate-500">|</span>
+          <span id="simSpeedVal" class="text-slate-400">1.0x</span>
+        </div>
+
+        <!-- Surge Alert Badge (Hidden by default, shown during surge) -->
+        <div id="surgeBannerBadge" class="hidden items-center gap-2 px-3 py-1.5 rounded-lg bg-red-950/80 border border-red-700 text-red-300 text-xs font-bold animate-pulse">
+          <i data-lucide="alert-triangle" class="w-4 h-4 text-red-400"></i>
+          <span>MASS CASUALTY SURGE ACTIVE</span>
+        </div>
+      </div>
+
+      <!-- Header Actions -->
+      <div class="flex items-center gap-2.5">
+        <button onclick="openSimulationDrawer()" class="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium border border-slate-700 transition">
+          <i data-lucide="sliders" class="w-4 h-4 text-slate-400"></i>
+          <span class="hidden sm:inline">Simulation Controls</span>
+        </button>
+
+        <button onclick="openPatientModal()" class="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md shadow-blue-600/30 transition">
+          <i data-lucide="user-plus" class="w-4 h-4"></i>
+          <span>New Patient & AI Triage</span>
+        </button>
+      </div>
+
+    </div>
+  </header>
+
+  <!-- ========================================================================= -->
+  <!-- MAIN CONTENT CONTAINER -->
+  <!-- ========================================================================= -->
+  <main class="flex-1 max-w-[1720px] w-full mx-auto p-4 lg:p-8 space-y-6">
+
+    <!-- ======================================================================= -->
+    <!-- 2. FOUR SUMMARY KPI CARDS -->
+    <!-- ======================================================================= -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4.5">
+
+      <!-- Card 1: Total Waiting -->
+      <div class="relative overflow-hidden rounded-2xl bg-slate-900 border border-slate-800/80 p-5 shadow-sm hover:border-slate-700 transition">
+        <div class="flex items-start justify-between">
+          <div>
+            <p class="text-xs font-medium tracking-wider uppercase text-slate-400">Total Waiting</p>
+            <h3 id="kpiTotalWaiting" class="text-3xl font-extrabold text-white mt-1.5 tracking-tight">--</h3>
+          </div>
+          <div class="p-3 rounded-xl bg-blue-500/10 border border-blue-500/20 text-blue-400">
+            <i data-lucide="users" class="w-6 h-6"></i>
+          </div>
+        </div>
+        <div class="mt-4 flex items-center justify-between text-xs text-slate-400 pt-3 border-t border-slate-800/80">
+          <span class="flex items-center gap-1 text-emerald-400 font-medium">
+            <i data-lucide="trending-up" class="w-3.5 h-3.5"></i> Live Queue
+          </span>
+          <span id="kpiWaitSubtext">Capacity: Optimal</span>
+        </div>
+      </div>
+
+      <!-- Card 2: Emergency Cases (ESI 1 & 2) -->
+      <div class="relative overflow-hidden rounded-2xl bg-slate-900 border border-slate-800/80 p-5 shadow-sm hover:border-slate-700 transition">
+        <div class="flex items-start justify-between">
+          <div>
+            <p class="text-xs font-medium tracking-wider uppercase text-slate-400">Emergency Cases</p>
+            <div class="flex items-baseline gap-2 mt-1.5">
+              <h3 id="kpiEmergencyCases" class="text-3xl font-extrabold text-red-400 tracking-tight">--</h3>
+              <span class="text-xs px-2 py-0.5 rounded-full bg-red-500/20 text-red-400 font-semibold border border-red-500/30">ESI 1 & 2</span>
+            </div>
+          </div>
+          <div class="p-3 rounded-xl bg-red-500/10 border border-red-500/20 text-red-400">
+            <i data-lucide="alert-octagon" class="w-6 h-6"></i>
+          </div>
+        </div>
+        <div class="mt-4 flex items-center justify-between text-xs text-slate-400 pt-3 border-t border-slate-800/80">
+          <span class="text-red-400 flex items-center gap-1">
+            <span class="w-2 h-2 rounded-full bg-red-500 animate-ping"></span> High Priority
+          </span>
+          <span>Target: &lt;10m eval</span>
+        </div>
+      </div>
+
+      <!-- Card 3: Available Doctors -->
+      <div class="relative overflow-hidden rounded-2xl bg-slate-900 border border-slate-800/80 p-5 shadow-sm hover:border-slate-700 transition">
+        <div class="flex items-start justify-between">
+          <div>
+            <p class="text-xs font-medium tracking-wider uppercase text-slate-400">Available Doctors</p>
+            <div class="flex items-baseline gap-2 mt-1.5">
+              <h3 id="kpiAvailableDocs" class="text-3xl font-extrabold text-emerald-400 tracking-tight">--</h3>
+              <span id="kpiTotalDocsRatio" class="text-xs text-slate-400 font-mono">/ 6 on duty</span>
+            </div>
+          </div>
+          <div class="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-400">
+            <i data-lucide="stethoscope" class="w-6 h-6"></i>
+          </div>
+        </div>
+        <div class="mt-4 flex items-center justify-between text-xs text-slate-400 pt-3 border-t border-slate-800/80">
+          <span class="text-slate-400 flex items-center gap-1">
+            <i data-lucide="check-circle-2" class="w-3.5 h-3.5 text-emerald-400"></i> Active Beds
+          </span>
+          <span id="kpiOccupancyRate" class="font-mono text-slate-300">--% occupied</span>
+        </div>
+      </div>
+
+      <!-- Card 4: Avg Predicted Wait Time -->
+      <div class="relative overflow-hidden rounded-2xl bg-slate-900 border border-slate-800/80 p-5 shadow-sm hover:border-slate-700 transition">
+        <div class="flex items-start justify-between">
+          <div>
+            <p class="text-xs font-medium tracking-wider uppercase text-slate-400">Avg Predicted Wait</p>
+            <div class="flex items-baseline gap-1 mt-1.5">
+              <h3 id="kpiAvgWaitTime" class="text-3xl font-extrabold text-amber-400 tracking-tight">--</h3>
+              <span class="text-sm font-medium text-slate-400">mins</span>
+            </div>
+          </div>
+          <div class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400">
+            <i data-lucide="clock" class="w-6 h-6"></i>
+          </div>
+        </div>
+        <div class="mt-4 flex items-center justify-between text-xs text-slate-400 pt-3 border-t border-slate-800/80">
+          <span class="text-amber-400 flex items-center gap-1 font-mono">
+            <i data-lucide="sparkles" class="w-3.5 h-3.5"></i> AI Calculated
+          </span>
+          <span id="kpiTreatedCount" class="text-slate-300">-- discharged today</span>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- ======================================================================= -->
+    <!-- 3. SPLIT-VIEW MAIN SECTION -->
+    <!-- Left: Dynamic Priority Queue Table (7 cols) -->
+    <!-- Right: Doctor Availability Cards (5 cols) -->
+    <!-- ======================================================================= -->
+    <div class="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
+
+      <!-- LEFT SIDE: DYNAMIC PRIORITY QUEUE TABLE (xl:col-span-7) -->
+      <section class="xl:col-span-7 bg-slate-900 rounded-2xl border border-slate-800/80 overflow-hidden shadow-sm flex flex-col">
+        
+        <!-- Queue Header with Search & Filters -->
+        <div class="p-5 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <div class="flex items-center gap-2">
+              <h2 class="text-base font-bold text-white flex items-center gap-2">
+                <i data-lucide="layers" class="w-4 h-4 text-blue-400"></i>
+                Dynamic Priority Queue
+              </h2>
+              <span id="queueCountBadge" class="text-xs font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">0 Patients</span>
+            </div>
+            <p class="text-xs text-slate-400 mt-0.5">Real-time anti-starvation dynamic scheduling with NEWS2 deterioration scoring</p>
+          </div>
+
+          <!-- Filters -->
+          <div class="flex items-center gap-2">
+            <div class="relative">
+              <i data-lucide="search" class="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-500"></i>
+              <input 
+                id="queueSearchInput" 
+                type="text" 
+                placeholder="Search patient or symptoms..." 
+                oninput="filterQueue()"
+                class="bg-slate-950 border border-slate-700 text-xs rounded-lg pl-8 pr-3 py-1.5 text-slate-200 placeholder-slate-500 focus:outline-none focus:border-blue-500 w-48 sm:w-56"
+              />
+            </div>
+            <select id="urgencyFilter" onchange="filterQueue()" class="bg-slate-950 border border-slate-700 text-xs rounded-lg px-2.5 py-1.5 text-slate-300 focus:outline-none focus:border-blue-500">
+              <option value="all">All Urgencies</option>
+              <option value="Resuscitation">Resuscitation (ESI 1)</option>
+              <option value="Emergent">Emergent (ESI 2)</option>
+              <option value="Urgent">Urgent (ESI 3)</option>
+              <option value="Less Urgent">Less Urgent (ESI 4)</option>
+              <option value="Non-Urgent">Non-Urgent (ESI 5)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Queue Table Container -->
+        <div class="overflow-x-auto min-h-[420px]">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-950/60 text-slate-400 font-semibold uppercase tracking-wider border-b border-slate-800/80">
+              <tr>
+                <th class="py-3 px-4">Priority</th>
+                <th class="py-3 px-4">Patient</th>
+                <th class="py-3 px-4">Triage / Urgency</th>
+                <th class="py-3 px-4">Vitals & Symptoms</th>
+                <th class="py-3 px-4">Elapsed / ETA</th>
+                <th class="py-3 px-4 text-right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="queueTableBody" class="divide-y divide-slate-800/60">
+              <!-- Dynamically populated via JS -->
+            </tbody>
+          </table>
+
+          <!-- Empty State -->
+          <div id="queueEmptyState" class="hidden flex-col items-center justify-center p-12 text-center text-slate-500">
+            <i data-lucide="check-circle" class="w-12 h-12 text-slate-600 mb-2"></i>
+            <p class="text-sm font-medium text-slate-400">Queue is Clear</p>
+            <p class="text-xs text-slate-500">No patients waiting in the acute care queue.</p>
+          </div>
+        </div>
+
+        <!-- Queue Footer Note -->
+        <div class="px-5 py-3 bg-slate-950/40 border-t border-slate-800/80 flex items-center justify-between text-xs text-slate-500">
+          <span class="flex items-center gap-1.5">
+            <span class="w-2 h-2 rounded-full bg-blue-500"></span>
+            Dynamic priority automatically ages waiting patients to avoid starvation.
+          </span>
+          <span class="font-mono">Auto-refreshed via WebSocket</span>
+        </div>
+
+      </section>
+
+      <!-- RIGHT SIDE: DOCTOR AVAILABILITY CARDS (xl:col-span-5) -->
+      <section class="xl:col-span-5 bg-slate-900 rounded-2xl border border-slate-800/80 p-5 shadow-sm space-y-4">
+        
+        <!-- Section Header -->
+        <div class="flex items-center justify-between border-b border-slate-800 pb-4">
+          <div>
+            <div class="flex items-center gap-2">
+              <h2 class="text-base font-bold text-white flex items-center gap-2">
+                <i data-lucide="user-check" class="w-4 h-4 text-emerald-400"></i>
+                Doctor Availability & Staffing
+              </h2>
+              <span id="docCountBadge" class="text-xs font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">0 On Duty</span>
+            </div>
+            <p class="text-xs text-slate-400 mt-0.5">Real-time room occupancy, consultation progress, and clinical workloads</p>
+          </div>
+        </div>
+
+        <!-- Doctor Cards List -->
+        <div id="doctorCardsList" class="space-y-3.5 max-h-[750px] overflow-y-auto pr-1">
+          <!-- Dynamically populated via JS -->
+        </div>
+
+      </section>
+
+    </div>
+  </main>
+
+  <!-- ========================================================================= -->
+  <!-- 4. MODAL DIALOG: NEW PATIENT REGISTRATION & AI TRIAGE -->
+  <!-- ========================================================================= -->
+  <div id="patientModal" class="fixed inset-0 z-50 hidden bg-slate-950/80 backdrop-blur-md overflow-y-auto p-4 sm:p-6 flex items-center justify-center transition-all">
+    <div class="relative w-full max-w-3xl bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden my-8">
+      
+      <!-- Modal Header -->
+      <div class="px-6 py-4.5 border-b border-slate-800 flex items-center justify-between bg-slate-900/60">
+        <div class="flex items-center gap-3">
+          <div class="w-9 h-9 rounded-xl bg-blue-600/20 text-blue-400 border border-blue-500/30 flex items-center justify-center font-bold">
+            <i data-lucide="shield-alert" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h3 class="text-base font-bold text-white">New Patient Registration & AI Triage</h3>
+            <p class="text-xs text-slate-400">Emergency Severity Index (ESI) & NEWS2 Deterioration Assessment</p>
+          </div>
+        </div>
+        <button onclick="closePatientModal()" class="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <!-- Quick Preset Clinical Scenarios -->
+      <div class="px-6 py-2.5 bg-slate-950/60 border-b border-slate-800 flex items-center gap-2 overflow-x-auto text-xs">
+        <span class="text-slate-400 shrink-0 font-medium">Quick Presets:</span>
+        <button onclick="applyPreset('cardiac')" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs border border-slate-700 shrink-0 transition">🚨 Acute Chest Pain</button>
+        <button onclick="applyPreset('trauma')" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs border border-slate-700 shrink-0 transition">🩸 Compound Fracture</button>
+        <button onclick="applyPreset('respiratory')" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs border border-slate-700 shrink-0 transition">🫁 Severe Asthma</button>
+        <button onclick="applyPreset('routine')" class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs border border-slate-700 shrink-0 transition">🩹 Minor Sprain</button>
+      </div>
+
+      <!-- Form Body -->
+      <div class="p-6 space-y-5 max-h-[70vh] overflow-y-auto">
+
+        <!-- Demographics -->
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Full Name *</label>
+            <input id="inputName" type="text" placeholder="e.g. Maria Gonzalez" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Age (Years) *</label>
+            <input id="inputAge" type="number" min="0" max="120" value="48" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-300 mb-1">Gender</label>
+            <select id="inputGender" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500">
+              <option value="Male">Male</option>
+              <option value="Female">Female</option>
+              <option value="Other">Other</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Chief Complaint -->
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1">Chief Complaint *</label>
+          <input id="inputComplaint" type="text" placeholder="e.g. Severe retrosternal chest pain radiating to left arm and jaw" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500" />
+        </div>
+
+        <!-- Symptoms Selection -->
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1.5">Symptoms & Clinical Presentation</label>
+          <div id="symptomChips" class="flex flex-wrap gap-1.5">
+            <!-- Dynamically populated or static chips -->
+          </div>
+        </div>
+
+        <!-- Vital Signs Grid -->
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-2">Physiological Vital Signs (NEWS2)</label>
+          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+            
+            <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+              <span class="text-slate-400 block text-[10px] uppercase font-bold">Heart Rate</span>
+              <div class="flex items-center gap-1 mt-1">
+                <input id="inputHR" type="number" value="84" class="w-full bg-transparent text-white font-mono font-bold focus:outline-none text-sm" />
+                <span class="text-[10px] text-slate-500">bpm</span>
+              </div>
+            </div>
+
+            <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+              <span class="text-slate-400 block text-[10px] uppercase font-bold">Systolic BP</span>
+              <div class="flex items-center gap-1 mt-1">
+                <input id="inputBPSys" type="number" value="130" class="w-full bg-transparent text-white font-mono font-bold focus:outline-none text-sm" />
+                <span class="text-[10px] text-slate-500">mmHg</span>
+              </div>
+            </div>
+
+            <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+              <span class="text-slate-400 block text-[10px] uppercase font-bold">Diastolic BP</span>
+              <div class="flex items-center gap-1 mt-1">
+                <input id="inputBPDia" type="number" value="82" class="w-full bg-transparent text-white font-mono font-bold focus:outline-none text-sm" />
+                <span class="text-[10px] text-slate-500">mmHg</span>
+              </div>
+            </div>
+
+            <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+              <span class="text-slate-400 block text-[10px] uppercase font-bold">Resp Rate</span>
+              <div class="flex items-center gap-1 mt-1">
+                <input id="inputRR" type="number" value="18" class="w-full bg-transparent text-white font-mono font-bold focus:outline-none text-sm" />
+                <span class="text-[10px] text-slate-500">/min</span>
+              </div>
+            </div>
+
+            <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+              <span class="text-slate-400 block text-[10px] uppercase font-bold">SpO2 Oxygen</span>
+              <div class="flex items-center gap-1 mt-1">
+                <input id="inputSpO2" type="number" step="0.5" value="98.0" class="w-full bg-transparent text-white font-mono font-bold focus:outline-none text-sm" />
+                <span class="text-[10px] text-slate-500">%</span>
+              </div>
+            </div>
+
+            <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800">
+              <span class="text-slate-400 block text-[10px] uppercase font-bold">Temp (°C)</span>
+              <div class="flex items-center gap-1 mt-1">
+                <input id="inputTemp" type="number" step="0.1" value="36.8" class="w-full bg-transparent text-white font-mono font-bold focus:outline-none text-sm" />
+                <span class="text-[10px] text-slate-500">°C</span>
+              </div>
+            </div>
+
+          </div>
+        </div>
+
+        <label class="flex items-center gap-2 text-xs text-slate-300">
+          <input type="checkbox" id="inputSupplementalOxygen" class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0" />
+          Receiving supplemental oxygen (adds 2 NEWS2 points)
+        </label>
+
+        <!-- Pain Scale & Consciousness -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <label class="text-xs font-semibold text-slate-300">Pain Scale (0-10)</label>
+              <span id="painValueBadge" class="text-xs font-mono font-bold text-amber-400">5 / 10</span>
+            </div>
+            <input id="inputPain" type="range" min="0" max="10" value="5" oninput="document.getElementById('painValueBadge').textContent = this.value + ' / 10'" class="w-full accent-blue-500 cursor-pointer" />
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-slate-300 mb-1">AVPU Consciousness</label>
+            <select id="inputAVPU" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500">
+              <option value="Alert">Alert (Fully conscious)</option>
+              <option value="Voice">Voice (Responds to verbal stimulus)</option>
+              <option value="Pain">Pain (Responds only to pain)</option>
+              <option value="Unresponsive">Unresponsive (Comatose)</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Risk Factors -->
+        <div>
+          <label class="block text-xs font-semibold text-slate-300 mb-1.5">Pre-existing Risk Factors</label>
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input type="checkbox" id="riskCardiac" class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0" />
+              <span>Cardiac Disease</span>
+            </label>
+            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input type="checkbox" id="riskHypertension" class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0" />
+              <span>Hypertension</span>
+            </label>
+            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input type="checkbox" id="riskDiabetes" class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0" />
+              <span>Diabetes Mellitus</span>
+            </label>
+            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input type="checkbox" id="riskRespiratory" class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0" />
+              <span>Asthma / COPD</span>
+            </label>
+            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input type="checkbox" id="riskImmuno" class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0" />
+              <span>Immunocompromised</span>
+            </label>
+            <label class="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input type="checkbox" id="riskPregnancy" class="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0" />
+              <span>Pregnancy</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Live AI Triage Assessment Preview Box -->
+        <div id="aiTriagePreviewBox" class="rounded-xl border border-blue-500/30 bg-blue-950/20 p-4 space-y-3">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <i data-lucide="cpu" class="w-4 h-4 text-blue-400"></i>
+              <h4 class="text-xs font-bold uppercase tracking-wider text-blue-300">Rule-Based Triage Support</h4>
+            </div>
+            <button type="button" onclick="runLiveTriageEvaluation()" class="text-xs px-2.5 py-1 rounded bg-blue-600/40 hover:bg-blue-600 text-blue-200 border border-blue-500/50 flex items-center gap-1 transition">
+              <i data-lucide="refresh-cw" class="w-3 h-3"></i> Calculate Triage
+            </button>
+          </div>
+
+          <div id="triageResultContent" class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div class="bg-slate-900/80 p-3 rounded-lg border border-slate-800">
+              <span class="text-[10px] text-slate-400 uppercase font-semibold block">Suggested Urgency</span>
+              <span id="previewUrgencyBadge" class="inline-block mt-1 text-xs font-bold px-2 py-0.5 rounded bg-amber-500/20 text-amber-400 border border-amber-500/30">ESI 3 - Urgent</span>
+            </div>
+            <div class="bg-slate-900/80 p-3 rounded-lg border border-slate-800">
+              <span class="text-[10px] text-slate-400 uppercase font-semibold block">Triage Priority</span>
+              <span id="previewScore" class="inline-block mt-1 text-sm font-mono font-bold text-white">62.0 / 100</span>
+            </div>
+            <div class="bg-slate-900/80 p-3 rounded-lg border border-slate-800">
+              <span class="text-[10px] text-slate-400 uppercase font-semibold block">NEWS2 Score</span>
+              <span id="previewNEWS2" class="inline-block mt-1 text-sm font-mono font-bold text-slate-300">2 (Low risk)</span>
+            </div>
+          </div>
+
+          <!-- Reasoning bullets -->
+          <div id="previewReasoning" class="text-xs text-slate-300 space-y-1 bg-slate-900/50 p-2.5 rounded-lg border border-slate-800/80">
+            <p class="text-[11px] text-slate-400 font-semibold">Clinical Rationale:</p>
+            <ul id="previewReasoningList" class="list-disc pl-4 space-y-0.5 text-slate-300 text-[11px]">
+              <li>Stable vitals, multi-resource evaluation required.</li>
+            </ul>
+          </div>
+          <div class="rounded-lg border border-slate-800 bg-slate-900/60 p-3 space-y-2">
+            <p class="text-[11px] font-semibold text-slate-300">Possible symptom matches <span class="text-slate-500">(not a diagnosis)</span></p>
+            <ul id="previewConditions" class="space-y-1 text-[11px] text-slate-300"><li>Calculate triage to see dataset matches.</li></ul>
+            <p id="previewSpecialties" class="text-[11px] text-slate-400"></p>
+            <ul id="previewDoctors" class="space-y-1 text-[11px] text-slate-400"></ul>
+          </div>
+          <p id="previewDisclaimer" class="text-[10px] text-amber-300/90">Possible matches only; not a diagnosis or a substitute for clinician assessment.</p>
+        </div>
+
+      </div>
+
+      <!-- Modal Footer -->
+      <div class="px-6 py-4 border-t border-slate-800 bg-slate-900/80 flex items-center justify-end gap-3">
+        <button onclick="closePatientModal()" class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium transition">
+          Cancel
+        </button>
+        <button onclick="submitPatientRegistration()" class="px-5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shadow-lg shadow-blue-600/30 flex items-center gap-1.5 transition">
+          <i data-lucide="check" class="w-4 h-4"></i>
+          <span>Confirm & Enqueue Patient</span>
+        </button>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ========================================================================= -->
+  <!-- 5. BOTTOM DRAWER: SIMULATION CONTROLS -->
+  <!-- ========================================================================= -->
+  <div id="simulationDrawer" class="fixed inset-x-0 bottom-0 z-50 transform translate-y-full transition-transform duration-300 ease-in-out bg-slate-900/95 backdrop-blur-xl border-t border-slate-800 shadow-2xl">
+    <div class="max-w-[1720px] mx-auto p-5 sm:p-6 space-y-5">
+      
+      <!-- Drawer Top Bar & Close -->
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <div class="flex items-center gap-3">
+          <div class="p-2 rounded-xl bg-purple-500/10 border border-purple-500/30 text-purple-400">
+            <i data-lucide="sliders" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h3 class="text-sm font-bold text-white flex items-center gap-2">
+              Hospital Simulation & Stress Testing Engine
+              <span class="text-[10px] px-2 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">Poisson Process</span>
+            </h3>
+            <p class="text-xs text-slate-400">Adjust clinical arrival rates, doctor shift capacity, simulation speed, or inject mass casualties</p>
+          </div>
+        </div>
+
+        <button onclick="closeSimulationDrawer()" class="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition">
+          <i data-lucide="chevron-down" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <!-- Controls Grid -->
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+
+        <!-- Slider 1: Patient Arrival Rate -->
+        <div class="bg-slate-950/60 p-4 rounded-xl border border-slate-800/80 space-y-2">
+          <div class="flex items-center justify-between">
+            <label class="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+              <i data-lucide="user-plus" class="w-3.5 h-3.5 text-blue-400"></i>
+              Patient Arrival Rate
+            </label>
+            <span id="drawerArrivalRateVal" class="text-xs font-mono font-bold px-2 py-0.5 rounded bg-blue-500/20 text-blue-400 border border-blue-500/30">18 / hr</span>
+          </div>
+          <input 
+            id="drawerArrivalRateSlider" 
+            type="range" 
+            min="2" 
+            max="60" 
+            value="18" 
+            oninput="updateSimulationSliders()" 
+            class="w-full accent-blue-500 cursor-pointer" 
+          />
+          <div class="flex justify-between text-[10px] text-slate-500">
+            <span>Low (2/hr)</span>
+            <span>Nominal (18/hr)</span>
+            <span>Overload (60/hr)</span>
+          </div>
+        </div>
+
+        <!-- Slider 2: Active Doctor Count -->
+        <div class="bg-slate-950/60 p-4 rounded-xl border border-slate-800/80 space-y-2">
+          <div class="flex items-center justify-between">
+            <label class="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+              <i data-lucide="stethoscope" class="w-3.5 h-3.5 text-emerald-400"></i>
+              Active Doctor Staffing
+            </label>
+            <span id="drawerDocCountVal" class="text-xs font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">5 Doctors</span>
+          </div>
+          <input 
+            id="drawerDocCountSlider" 
+            type="range" 
+            min="1" 
+            max="6" 
+            value="5" 
+            oninput="updateSimulationSliders()" 
+            class="w-full accent-emerald-500 cursor-pointer" 
+          />
+          <div class="flex justify-between text-[10px] text-slate-500">
+            <span>1 Bay</span>
+            <span>3 Bays</span>
+            <span>6 Full Staff</span>
+          </div>
+        </div>
+
+        <!-- Speed Buttons -->
+        <div class="bg-slate-950/60 p-4 rounded-xl border border-slate-800/80 space-y-2">
+          <label class="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+            <i data-lucide="fast-forward" class="w-3.5 h-3.5 text-amber-400"></i>
+            Simulation Clock Speed
+          </label>
+          <div class="grid grid-cols-4 gap-1.5 pt-1">
+            <button onclick="setSimSpeed(0.5)" class="sim-speed-btn py-1.5 rounded text-xs font-mono bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 transition" data-speed="0.5">0.5x</button>
+            <button onclick="setSimSpeed(1.0)" class="sim-speed-btn py-1.5 rounded text-xs font-mono bg-blue-600 text-white font-bold border border-blue-500 transition" data-speed="1.0">1.0x</button>
+            <button onclick="setSimSpeed(2.0)" class="sim-speed-btn py-1.5 rounded text-xs font-mono bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 transition" data-speed="2.0">2.0x</button>
+            <button onclick="setSimSpeed(5.0)" class="sim-speed-btn py-1.5 rounded text-xs font-mono bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 transition" data-speed="5.0">5.0x</button>
+          </div>
+        </div>
+
+        <!-- Action Triggers -->
+        <div class="bg-slate-950/60 p-4 rounded-xl border border-slate-800/80 flex flex-col justify-between gap-2.5">
+          <div class="flex items-center gap-2">
+            <button id="drawerPlayPauseBtn" onclick="togglePlayPause()" class="flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition shadow">
+              <i data-lucide="pause" class="w-3.5 h-3.5"></i>
+              <span>Pause Sim</span>
+            </button>
+            <button onclick="resetSimulation()" class="py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-medium border border-slate-700 transition">
+              <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+            </button>
+          </div>
+
+          <button onclick="triggerSurge()" class="w-full py-2 px-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition shadow-lg shadow-red-600/20">
+            <i data-lucide="alert-triangle" class="w-3.5 h-3.5"></i>
+            <span>🚨 Trigger Mass Casualty Surge</span>
+          </button>
+        </div>
+
+      </div>
+
+    </div>
+  </div>
+
+  <!-- CLINICIAN MANUAL OVERRIDE MODAL -->
+  <div id="overrideModal" class="fixed inset-0 z-50 hidden bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
+    <div class="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-5 shadow-2xl space-y-4">
+      <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+        <h4 class="text-sm font-bold text-white flex items-center gap-2">
+          <i data-lucide="edit-3" class="w-4 h-4 text-blue-400"></i>
+          Clinician Manual Priority Override
+        </h4>
+        <button onclick="closeOverrideModal()" class="text-slate-400 hover:text-white"><i data-lucide="x" class="w-4 h-4"></i></button>
+      </div>
+      <p class="text-xs text-slate-400">Adjust the dynamic priority score of patient <strong id="overridePatientName" class="text-white"></strong>.</p>
+      
+      <div>
+        <label class="block text-xs font-semibold text-slate-300 mb-1">New Priority Score (0 - 100)</label>
+        <input id="overrideScoreInput" type="number" min="0" max="100" step="0.5" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500" />
+      </div>
+
+      <div>
+        <label class="block text-xs font-semibold text-slate-300 mb-1">Clinical Justification</label>
+        <input id="overrideReasonInput" type="text" placeholder="e.g. Acute clinical deterioration observed at bedside" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500" />
+      </div>
+
+      <div class="flex justify-end gap-2 pt-2">
+        <button onclick="closeOverrideModal()" class="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 text-xs">Cancel</button>
+        <button onclick="submitPriorityOverride()" class="px-4 py-1.5 rounded-lg bg-blue-600 text-white font-bold text-xs">Apply Override</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ========================================================================= -->
+  <!-- APPLICATION LOGIC & WEBSOCKET ENGINE -->
+  <!-- ========================================================================= -->
+  <script>
+    // State store
+    let state = {
+      kpis: {},
+      queue: [],
+      doctors: [],
+      simulation: {
+        is_running: true,
+        speed_multiplier: 1.0,
+        arrival_rate_per_hour: 18.0,
+        active_doctor_count: 5,
+        surge_mode_active: false,
+      },
+      activeOverridePatientId: null,
+    };
+
+    let ws = null;
+    let wsReconnectTimer = null;
+
+    const ALL_SYMPTOMS = [
+      "Chest Pain", "Shortness of Breath", "Diaphoresis", "High Fever", 
+      "Trauma / Bleeding", "Severe Headache", "Abdominal Pain", "Dizziness",
+      "Compound Fracture", "Cyanosis", "Petechial Rash", "Vomiting", "Dysuria"
+    ];
+    let selectedSymptoms = new Set(["Chest Pain", "Shortness of Breath"]);
+
+    // Initialize UI
+    window.addEventListener("DOMContentLoaded", () => {
+      renderSymptomChips();
+      connectWebSocket();
+      fetchInitialData();
+      lucide.createIcons();
+    });
+
+    // -------------------------------------------------------------------------
+    // WEBSOCKET & REST FALLBACK
+    // -------------------------------------------------------------------------
+    function connectWebSocket() {
+      const loc = window.location;
+      const wsProtocol = loc.protocol === "https:" ? "wss:" : "ws:";
+      const wsUrl = `${wsProtocol}//${loc.host}/ws`;
+
+      try {
+        ws = new WebSocket(wsUrl);
+
+        ws.onopen = () => {
+          console.log("[WS] Connected to live hospital feed");
+          document.getElementById("wsStatusBadge").className = "flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-950/60 border border-emerald-800/60 text-emerald-400 text-xs font-medium";
+          document.getElementById("wsStatusText").textContent = "Live Feed Active";
+          if (wsReconnectTimer) clearInterval(wsReconnectTimer);
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
+            handleWebSocketMessage(data);
+          } catch (e) {
+            console.error("WS Parse error:", e);
+          }
+        };
+
+        ws.onclose = () => {
+          console.warn("[WS] Disconnected, scheduling reconnect...");
+          document.getElementById("wsStatusBadge").className = "flex items-center gap-2 px-3 py-1.5 rounded-lg bg-amber-950/60 border border-amber-800/60 text-amber-400 text-xs font-medium";
+          document.getElementById("wsStatusText").textContent = "Reconnecting...";
+          wsReconnectTimer = setTimeout(connectWebSocket, 2000);
+        };
+
+        ws.onerror = (err) => {
+          console.error("[WS] Error:", err);
+        };
+      } catch (e) {
+        console.error("WS Init error:", e);
+      }
+    }
+
+    function handleWebSocketMessage(msg) {
+      if (msg.type === "INITIAL_STATE" || msg.type === "TICK") {
+        if (msg.payload.kpis) state.kpis = msg.payload.kpis;
+        if (msg.payload.queue) state.queue = msg.payload.queue;
+        if (msg.payload.doctors) state.doctors = msg.payload.doctors;
+        if (msg.payload.simulation) state.simulation = msg.payload.simulation;
+        updateUI();
+      } else if (msg.type === "SURGE_TRIGGERED") {
+        state.simulation.surge_mode_active = true;
+        showSurgeBanner();
+        fetchInitialData();
+      } else if (msg.type === "SIMULATION_RESET") {
+        fetchInitialData();
+      }
+    }
+
+    async function fetchInitialData() {
+      try {
+        const [kpiRes, queueRes, docRes, simRes] = await Promise.all([
+          fetch('/api/kpis'),
+          fetch('/api/queue'),
+          fetch('/api/doctors'),
+          fetch('/api/simulation'),
+        ]);
+        state.kpis = await kpiRes.json();
+        state.queue = await queueRes.json();
+        state.doctors = await docRes.json();
+        state.simulation = await simRes.json();
+        updateUI();
+      } catch (e) {
+        console.error("Error fetching initial state:", e);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // RENDER FUNCTIONS
+    // -------------------------------------------------------------------------
+    function updateUI() {
+      renderKPIs();
+      filterQueue();
+      renderDoctors();
+      renderSimulationStatus();
+    }
+
+    function renderKPIs() {
+      document.getElementById('kpiTotalWaiting').textContent = state.kpis.total_waiting ?? 0;
+      document.getElementById('kpiEmergencyCases').textContent = state.kpis.emergency_cases ?? 0;
+      document.getElementById('kpiAvailableDocs').textContent = state.kpis.available_doctors ?? 0;
+      document.getElementById('kpiAvgWaitTime').textContent = state.kpis.avg_predicted_wait_time ?? 0;
+
+      const totalDocs = state.doctors.length || 6;
+      document.getElementById('kpiTotalDocsRatio').textContent = `/ ${totalDocs} on duty`;
+      document.getElementById('kpiOccupancyRate').textContent = `${state.kpis.bed_occupancy_rate ?? 0}% capacity`;
+      document.getElementById('kpiTreatedCount').textContent = `${state.kpis.total_treated_today ?? 0} discharged today`;
+
+      // Wait subtext
+      const wait = state.kpis.total_waiting || 0;
+      document.getElementById('kpiWaitSubtext').textContent = wait > 8 ? "Stress: High Load" : (wait > 4 ? "Load: Moderate" : "Capacity: Optimal");
+    }
+
+    function filterQueue() {
+      const search = (document.getElementById('queueSearchInput')?.value || '').toLowerCase();
+      const urgency = document.getElementById('urgencyFilter')?.value || 'all';
+
+      let filtered = state.queue.filter(p => {
+        const matchSearch = p.name.toLowerCase().includes(search) || 
+                            p.id.toLowerCase().includes(search) || 
+                            p.chief_complaint.toLowerCase().includes(search);
+        const matchUrgency = urgency === 'all' || p.triage.urgency_category.toLowerCase() === urgency.toLowerCase();
+        return matchSearch && matchUrgency;
+      });
+
+      renderQueueTable(filtered);
+    }
+
+    function renderQueueTable(patients) {
+      const tbody = document.getElementById('queueTableBody');
+      const emptyState = document.getElementById('queueEmptyState');
+      document.getElementById('queueCountBadge').textContent = `${patients.length} Waiting`;
+
+      if (!patients || patients.length === 0) {
+        tbody.innerHTML = '';
+        emptyState.classList.remove('hidden');
+        emptyState.classList.add('flex');
+        return;
+      }
+
+      emptyState.classList.add('hidden');
+      emptyState.classList.remove('flex');
+
+      tbody.innerHTML = patients.map((p, idx) => {
+        const urgencyColor = getUrgencyBadgeColor(p.triage.esi_level);
+        const isCritical = p.triage.esi_level === 1 || p.triage.esi_level === 2;
+
+        return `
+          <tr class="hover:bg-slate-800/40 transition group border-b border-slate-800/50">
+            <!-- Priority Score -->
+            <td class="py-3 px-4">
+              <div class="flex items-center gap-1.5">
+                <span class="font-mono text-sm font-bold ${isCritical ? 'text-red-400' : 'text-slate-200'}">
+                  ${p.dynamic_priority}
+                </span>
+                ${isCritical ? '<i data-lucide="flame" class="w-3.5 h-3.5 text-red-500 animate-pulse"></i>' : ''}
+              </div>
+              <span class="text-[10px] text-slate-500 font-mono">#${idx + 1} in line</span>
+            </td>
+
+            <!-- Patient Info -->
+            <td class="py-3 px-4">
+              <div class="font-bold text-white">${p.name}</div>
+              <div class="text-[11px] text-slate-400 font-mono">${p.id} &bull; ${p.age}y &bull; ${p.gender}</div>
+            </td>
+
+            <!-- Urgency Level -->
+            <td class="py-3 px-4">
+              <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold ${urgencyColor.bg} ${urgencyColor.text} border ${urgencyColor.border}">
+                <span class="w-1.5 h-1.5 rounded-full ${urgencyColor.dot}"></span>
+                ESI ${p.triage.esi_level}: ${p.triage.urgency_category}
+              </span>
+            </td>
+
+            <!-- Vitals & Chief Complaint -->
+            <td class="py-3 px-4 max-w-xs">
+              <p class="text-xs text-slate-200 truncate font-medium" title="${p.chief_complaint}">${p.chief_complaint}</p>
+              <div class="flex flex-wrap gap-2 text-[10px] text-slate-400 font-mono mt-1">
+                <span>HR: <strong class="text-slate-200">${p.vitals.heart_rate}</strong></span>
+                <span>BP: <strong class="text-slate-200">${p.vitals.blood_pressure_sys}/${p.vitals.blood_pressure_dia}</strong></span>
+                <span>SpO2: <strong class="${p.vitals.oxygen_saturation < 92 ? 'text-red-400 font-bold' : 'text-slate-200'}">${p.vitals.oxygen_saturation}%</strong></span>
+                <span>Pain: <strong class="text-amber-400">${p.vitals.pain_level}/10</strong></span>
+              </div>
+            </td>
+
+            <!-- Elapsed / Predicted ETA -->
+            <td class="py-3 px-4 whitespace-nowrap">
+              <div class="text-xs text-slate-300 font-mono">
+                <i data-lucide="clock" class="w-3 h-3 inline text-slate-500 mr-1"></i>
+                Waited: <strong class="text-white">${Math.round(p.elapsed_wait_time_minutes)}m</strong>
+              </div>
+              <div class="text-[11px] font-mono mt-0.5 ${p.predicted_wait_time_minutes <= 5 ? 'text-emerald-400 font-semibold' : 'text-amber-400'}">
+                ETA: ~${Math.round(p.predicted_wait_time_minutes)} mins
+              </div>
+            </td>
+
+            <!-- Actions -->
+            <td class="py-3 px-4 text-right whitespace-nowrap">
+              <div class="flex items-center justify-end gap-1.5">
+                <button onclick="openOverrideModal('${p.id}', '${p.name}', ${p.dynamic_priority})" title="Clinician Priority Override" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition">
+                  <i data-lucide="sliders" class="w-3.5 h-3.5"></i>
+                </button>
+                <button onclick="dischargePatient('${p.id}')" title="Discharge / Remove" class="p-1.5 rounded-lg bg-slate-800 hover:bg-red-950 text-slate-400 hover:text-red-400 transition">
+                  <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+                </button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
+      lucide.createIcons();
+    }
+
+    function getUrgencyBadgeColor(esi) {
+      switch (esi) {
+        case 1:
+          return { bg: 'bg-red-500/20', text: 'text-red-400', border: 'border-red-500/30', dot: 'bg-red-500 animate-ping' };
+        case 2:
+          return { bg: 'bg-orange-500/20', text: 'text-orange-400', border: 'border-orange-500/30', dot: 'bg-orange-500' };
+        case 3:
+          return { bg: 'bg-yellow-500/20', text: 'text-yellow-400', border: 'border-yellow-500/30', dot: 'bg-yellow-500' };
+        case 4:
+          return { bg: 'bg-blue-500/20', text: 'text-blue-400', border: 'border-blue-500/30', dot: 'bg-blue-500' };
+        default:
+          return { bg: 'bg-emerald-500/20', text: 'text-emerald-400', border: 'border-emerald-500/30', dot: 'bg-emerald-500' };
+      }
+    }
+
+    function renderDoctors() {
+      const container = document.getElementById('doctorCardsList');
+      const activeDocs = state.doctors.filter(d => d.status !== 'Off Duty');
+      document.getElementById('docCountBadge').textContent = `${activeDocs.length} Active / ${state.doctors.length} Total`;
+
+      if (!state.doctors || state.doctors.length === 0) {
+        container.innerHTML = '<p class="text-xs text-slate-500">No doctors on duty.</p>';
+        return;
+      }
+
+      container.innerHTML = state.doctors.map(d => {
+        const isConsulting = d.status === 'In Consultation';
+        const isAvailable = d.status === 'Available';
+        const isOnBreak = d.status === 'On Break';
+
+        let statusColor = "bg-slate-800 text-slate-400 border-slate-700";
+        if (isAvailable) statusColor = "bg-emerald-500/20 text-emerald-400 border-emerald-500/30";
+        else if (isConsulting) statusColor = "bg-blue-500/20 text-blue-400 border-blue-500/30";
+        else if (isOnBreak) statusColor = "bg-amber-500/20 text-amber-400 border-amber-500/30";
+
+        return `
+          <div class="bg-slate-950/80 rounded-xl border border-slate-800/80 p-4 space-y-3 hover:border-slate-700 transition">
+            
+            <!-- Doctor Top Row -->
+            <div class="flex items-start justify-between gap-3">
+              <div class="flex items-center gap-3">
+                <div class="w-10 h-10 rounded-full flex items-center justify-center font-bold text-white text-xs border border-white/10" style="background: ${d.avatar_color || '#3b82f6'}">
+                  ${d.name.split(' ').map(n=>n[0]).slice(0, 2).join('')}
+                </div>
+                <div>
+                  <h4 class="text-xs font-bold text-white flex items-center gap-1.5">
+                    ${d.name}
+                    <span class="text-[10px] font-normal text-slate-400">(${d.room_number})</span>
+                  </h4>
+                  <p class="text-[11px] text-slate-400">${d.specialty}</p>
+                </div>
+              </div>
+
+              <!-- Status Badge -->
+              <span class="px-2.5 py-1 rounded-full text-[11px] font-semibold border ${statusColor} shrink-0">
+                ${d.status}
+              </span>
+            </div>
+
+            <!-- Active Consultation Progress Bar (if busy) -->
+            ${isConsulting ? `
+              <div class="bg-slate-900/90 rounded-lg p-2.5 border border-slate-800 space-y-1.5">
+                <div class="flex items-center justify-between text-xs">
+                  <span class="text-slate-300 font-medium truncate flex items-center gap-1.5">
+                    <i data-lucide="user" class="w-3.5 h-3.5 text-blue-400"></i>
+                    ${d.current_patient_name || 'Patient in bay'}
+                  </span>
+                  <span class="text-[10px] font-mono text-blue-400 font-bold">${Math.round(d.consultation_progress_pct)}%</span>
+                </div>
+                <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                  <div class="h-full bg-gradient-to-r from-blue-500 to-cyan-400 rounded-full transition-all duration-300" style="width: ${d.consultation_progress_pct}%"></div>
+                </div>
+                <div class="flex items-center justify-between text-[10px] text-slate-500 font-mono">
+                  <span>Elapsed: ${Math.round(d.consultation_elapsed_min)}m</span>
+                  <span>Remaining: ~${Math.round(d.consultation_remaining_min)}m</span>
+                </div>
+              </div>
+            ` : ''}
+
+            <!-- Workload Metrics & Actions -->
+            <div class="flex items-center justify-between pt-2 border-t border-slate-800/80 text-[11px] text-slate-400">
+              <div class="flex items-center gap-3">
+                <span title="Patients Seen Today">
+                  <i data-lucide="check-check" class="w-3.5 h-3.5 inline text-emerald-400 mr-0.5"></i>
+                  ${d.patients_treated_today} treated
+                </span>
+                <span title="Fatigue Level" class="${d.fatigue_score > 60 ? 'text-amber-400 font-semibold' : ''}">
+                  <i data-lucide="zap" class="w-3.5 h-3.5 inline mr-0.5"></i>
+                  ${Math.round(d.fatigue_score)}% stress
+                </span>
+              </div>
+
+              <!-- Action buttons -->
+              <div class="flex items-center gap-1.5">
+                ${isConsulting ? `
+                  <button onclick="finishDoctorConsultation('${d.id}')" class="px-2 py-1 rounded bg-blue-600/30 hover:bg-blue-600 text-blue-300 hover:text-white text-[10px] font-bold border border-blue-500/40 transition">
+                    Discharge Bay
+                  </button>
+                ` : `
+                  <button onclick="toggleDoctorBreak('${d.id}')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] border border-slate-700 transition">
+                    ${isOnBreak ? 'End Break' : 'Take Break'}
+                  </button>
+                `}
+              </div>
+            </div>
+
+          </div>
+        `;
+      }).join('');
+
+      lucide.createIcons();
+    }
+
+    function renderSimulationStatus() {
+      const isRunning = state.simulation.is_running;
+      document.getElementById('simStatusVal').textContent = isRunning ? "RUNNING" : "PAUSED";
+      document.getElementById('simStatusVal').className = isRunning ? "text-emerald-400" : "text-amber-400";
+      document.getElementById('simSpeedVal').textContent = `${state.simulation.speed_multiplier}x`;
+
+      const playBtn = document.getElementById('drawerPlayPauseBtn');
+      if (playBtn) {
+        playBtn.innerHTML = isRunning 
+          ? '<i data-lucide="pause" class="w-3.5 h-3.5"></i><span>Pause Sim</span>'
+          : '<i data-lucide="play" class="w-3.5 h-3.5"></i><span>Start Sim</span>';
+        playBtn.className = isRunning
+          ? 'flex-1 py-2 px-3 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition shadow'
+          : 'flex-1 py-2 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition shadow';
+      }
+
+      // Slider displays
+      document.getElementById('drawerArrivalRateVal').textContent = `${state.simulation.arrival_rate_per_hour} / hr`;
+      document.getElementById('drawerArrivalRateSlider').value = state.simulation.arrival_rate_per_hour;
+      document.getElementById('drawerDocCountVal').textContent = `${state.simulation.active_doctor_count} Doctors`;
+      document.getElementById('drawerDocCountSlider').value = state.simulation.active_doctor_count;
+
+      lucide.createIcons();
+    }
+
+    function showSurgeBanner() {
+      const banner = document.getElementById('surgeBannerBadge');
+      banner.classList.remove('hidden');
+      banner.classList.add('flex');
+    }
+
+    // -------------------------------------------------------------------------
+    // ACTIONS & CONTROLS
+    // -------------------------------------------------------------------------
+    async function togglePlayPause() {
+      const endpoint = state.simulation.is_running ? '/api/simulation/pause' : '/api/simulation/start';
+      await fetch(endpoint, { method: 'POST' });
+      state.simulation.is_running = !state.simulation.is_running;
+      renderSimulationStatus();
+    }
+
+    async function setSimSpeed(speed) {
+      await fetch('/api/simulation/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ speed_multiplier: speed }),
+      });
+      state.simulation.speed_multiplier = speed;
+      document.querySelectorAll('.sim-speed-btn').forEach(btn => {
+        if (parseFloat(btn.dataset.speed) === speed) {
+          btn.className = "sim-speed-btn py-1.5 rounded text-xs font-mono bg-blue-600 text-white font-bold border border-blue-500 transition";
+        } else {
+          btn.className = "sim-speed-btn py-1.5 rounded text-xs font-mono bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 transition";
+        }
+      });
+      renderSimulationStatus();
+    }
+
+    async function updateSimulationSliders() {
+      const arrival = parseFloat(document.getElementById('drawerArrivalRateSlider').value);
+      const docCount = parseInt(document.getElementById('drawerDocCountSlider').value);
+
+      document.getElementById('drawerArrivalRateVal').textContent = `${arrival} / hr`;
+      document.getElementById('drawerDocCountVal').textContent = `${docCount} Doctors`;
+
+      await fetch('/api/simulation/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ arrival_rate_per_hour: arrival, active_doctor_count: docCount }),
+      });
+    }
+
+    async function triggerSurge() {
+      await fetch('/api/simulation/surge', { method: 'POST' });
+      showSurgeBanner();
+      fetchInitialData();
+    }
+
+    async function resetSimulation() {
+      await fetch('/api/simulation/reset', { method: 'POST' });
+      document.getElementById('surgeBannerBadge').classList.add('hidden');
+      document.getElementById('surgeBannerBadge').classList.remove('flex');
+      fetchInitialData();
+    }
+
+    async function toggleDoctorBreak(docId) {
+      await fetch(`/api/doctors/${docId}/toggle_break`, { method: 'POST' });
+      fetchInitialData();
+    }
+
+    async function finishDoctorConsultation(docId) {
+      await fetch(`/api/doctors/${docId}/finish_consultation`, { method: 'POST' });
+      fetchInitialData();
+    }
+
+    async function dischargePatient(patientId) {
+      await fetch(`/api/queue/${patientId}`, { method: 'DELETE' });
+      fetchInitialData();
+    }
+
+    // -------------------------------------------------------------------------
+    // CLINICIAN PRIORITY OVERRIDE
+    // -------------------------------------------------------------------------
+    function openOverrideModal(patientId, patientName, currentPriority) {
+      state.activeOverridePatientId = patientId;
+      document.getElementById('overridePatientName').textContent = patientName;
+      document.getElementById('overrideScoreInput').value = currentPriority;
+      document.getElementById('overrideReasonInput').value = "Clinical bedside deterioration";
+      document.getElementById('overrideModal').classList.remove('hidden');
+    }
+
+    function closeOverrideModal() {
+      document.getElementById('overrideModal').classList.add('hidden');
+      state.activeOverridePatientId = null;
+    }
+
+    async function submitPriorityOverride() {
+      if (!state.activeOverridePatientId) return;
+      const score = parseFloat(document.getElementById('overrideScoreInput').value);
+      const reason = document.getElementById('overrideReasonInput').value;
+
+      await fetch(`/api/queue/${state.activeOverridePatientId}/prioritize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ priority_score: score, reason: reason }),
+      });
+
+      closeOverrideModal();
+      fetchInitialData();
+    }
+
+    // -------------------------------------------------------------------------
+    // DRAWER TOGGLES
+    // -------------------------------------------------------------------------
+    function openSimulationDrawer() {
+      document.getElementById('simulationDrawer').classList.remove('translate-y-full');
+    }
+
+    function closeSimulationDrawer() {
+      document.getElementById('simulationDrawer').classList.add('translate-y-full');
+    }
+
+    // -------------------------------------------------------------------------
+    // NEW PATIENT & AI TRIAGE MODAL
+    // -------------------------------------------------------------------------
+    function openPatientModal() {
+      document.getElementById('patientModal').classList.remove('hidden');
+      runLiveTriageEvaluation();
+    }
+
+    function closePatientModal() {
+      document.getElementById('patientModal').classList.add('hidden');
+    }
+
+    function renderSymptomChips() {
+      const container = document.getElementById('symptomChips');
+      container.innerHTML = ALL_SYMPTOMS.map(symp => {
+        const isSelected = selectedSymptoms.has(symp);
+        return `
+          <button 
+            type="button" 
+            onclick="toggleSymptom('${symp}')" 
+            class="px-2.5 py-1 rounded-lg text-xs font-medium border transition ${
+              isSelected 
+                ? 'bg-blue-600/30 text-blue-300 border-blue-500/50' 
+                : 'bg-slate-950 text-slate-400 border-slate-800 hover:border-slate-700'
+            }"
+          >
+            ${isSelected ? '✓ ' : '+ '}${symp}
+          </button>
+        `;
+      }).join('');
+    }
+
+    function toggleSymptom(symp) {
+      if (selectedSymptoms.has(symp)) selectedSymptoms.delete(symp);
+      else selectedSymptoms.add(symp);
+      renderSymptomChips();
+      runLiveTriageEvaluation();
+    }
+
+    function applyPreset(preset) {
+      if (preset === 'cardiac') {
+        document.getElementById('inputName').value = "Marcus Holloway";
+        document.getElementById('inputAge').value = "59";
+        document.getElementById('inputComplaint').value = "Crushing chest pain radiating to left jaw with cold sweats";
+        selectedSymptoms = new Set(["Chest Pain", "Shortness of Breath", "Diaphoresis"]);
+        document.getElementById('inputHR').value = "118";
+        document.getElementById('inputBPSys').value = "172";
+        document.getElementById('inputBPDia').value = "104";
+        document.getElementById('inputRR').value = "24";
+        document.getElementById('inputSpO2').value = "91.5";
+        document.getElementById('inputTemp').value = "37.2";
+        document.getElementById('inputPain').value = "9";
+        document.getElementById('riskCardiac').checked = true;
+      } else if (preset === 'trauma') {
+        document.getElementById('inputName').value = "Sarah Jenkins";
+        document.getElementById('inputAge').value = "28";
+        document.getElementById('inputComplaint').value = "Open fractured femur with heavy venous bleeding after collision";
+        selectedSymptoms = new Set(["Trauma / Bleeding", "Compound Fracture"]);
+        document.getElementById('inputHR').value = "125";
+        document.getElementById('inputBPSys').value = "102";
+        document.getElementById('inputBPDia').value = "64";
+        document.getElementById('inputRR').value = "22";
+        document.getElementById('inputSpO2').value = "98.0";
+        document.getElementById('inputTemp').value = "36.6";
+        document.getElementById('inputPain').value = "10";
+        document.getElementById('riskCardiac').checked = false;
+      } else if (preset === 'respiratory') {
+        document.getElementById('inputName').value = "Liam O'Connor";
+        document.getElementById('inputAge').value = "34";
+        document.getElementById('inputComplaint').value = "Severe wheezing, tachypnea, non-responsive to albuterol rescue inhaler";
+        selectedSymptoms = new Set(["Shortness of Breath", "Cyanosis"]);
+        document.getElementById('inputHR').value = "122";
+        document.getElementById('inputBPSys').value = "140";
+        document.getElementById('inputBPDia').value = "88";
+        document.getElementById('inputRR').value = "28";
+        document.getElementById('inputSpO2').value = "89.0";
+        document.getElementById('inputTemp').value = "37.0";
+        document.getElementById('inputPain').value = "6";
+        document.getElementById('riskRespiratory').checked = true;
+      } else if (preset === 'routine') {
+        document.getElementById('inputName').value = "Emily Watson";
+        document.getElementById('inputAge').value = "24";
+        document.getElementById('inputComplaint').value = "Mild inversion right ankle sprain while jogging";
+        selectedSymptoms = new Set([]);
+        document.getElementById('inputHR').value = "72";
+        document.getElementById('inputBPSys').value = "118";
+        document.getElementById('inputBPDia').value = "76";
+        document.getElementById('inputRR').value = "14";
+        document.getElementById('inputSpO2').value = "99.5";
+        document.getElementById('inputTemp').value = "36.6";
+        document.getElementById('inputPain').value = "3";
+        document.getElementById('riskCardiac').checked = false;
+        document.getElementById('riskRespiratory').checked = false;
+      }
+      document.getElementById('painValueBadge').textContent = document.getElementById('inputPain').value + ' / 10';
+      renderSymptomChips();
+      runLiveTriageEvaluation();
+    }
+
+    function buildRegistrationPayload() {
+      return {
+        name: document.getElementById('inputName').value || "Anonymous Patient",
+        age: parseInt(document.getElementById('inputAge').value) || 35,
+        gender: document.getElementById('inputGender').value,
+        chief_complaint: document.getElementById('inputComplaint').value || "Acute medical evaluation requested",
+        symptoms: Array.from(selectedSymptoms),
+        vitals: {
+          heart_rate: parseInt(document.getElementById('inputHR').value) || 80,
+          blood_pressure_sys: parseInt(document.getElementById('inputBPSys').value) || 120,
+          blood_pressure_dia: parseInt(document.getElementById('inputBPDia').value) || 80,
+          respiratory_rate: parseInt(document.getElementById('inputRR').value) || 16,
+          oxygen_saturation: parseFloat(document.getElementById('inputSpO2').value) || 98.0,
+          temperature_c: parseFloat(document.getElementById('inputTemp').value) || 36.8,
+          pain_level: parseInt(document.getElementById('inputPain').value) || 0,
+          consciousness_level: document.getElementById('inputAVPU').value || "Alert",
+          supplemental_oxygen: document.getElementById('inputSupplementalOxygen').checked,
+        },
+        risk_factors: {
+          cardiac_history: document.getElementById('riskCardiac').checked,
+          hypertension: document.getElementById('riskHypertension').checked,
+          diabetes: document.getElementById('riskDiabetes').checked,
+          respiratory_disease: document.getElementById('riskRespiratory').checked,
+          immunocompromised: document.getElementById('riskImmuno').checked,
+          pregnancy: document.getElementById('riskPregnancy').checked,
+        }
+      };
+    }
+
+    async function runLiveTriageEvaluation() {
+      const payload = buildRegistrationPayload();
+      try {
+        const res = await fetch('/api/patients/triage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) return;
+        const triage = await res.json();
+
+        // Render preview
+        const badge = document.getElementById('previewUrgencyBadge');
+        badge.textContent = `ESI ${triage.esi_level} - ${triage.urgency_category}`;
+        const color = getUrgencyBadgeColor(triage.esi_level);
+        badge.className = `inline-block mt-1 text-xs font-bold px-2 py-0.5 rounded border ${color.bg} ${color.text} ${color.border}`;
+
+        document.getElementById('previewScore').textContent = `${triage.priority_score} / 100`;
+        document.getElementById('previewNEWS2').textContent = triage.news2_applicable ? `${triage.news2_score} (NEWS2)` : 'Not applicable';
+
+        const reasonList = document.getElementById('previewReasoningList');
+        reasonList.replaceChildren(...(triage.ai_reasoning || []).map(r => {
+          const li = document.createElement('li'); li.textContent = r; return li;
+        }));
+        const conditions = document.getElementById('previewConditions');
+        const conditionRows = (triage.possible_conditions || []).map(condition => {
+          const li = document.createElement('li');
+          const evidence = (condition.matched_symptoms || []).join(', ');
+          li.textContent = evidence ? `${condition.disease} — matched: ${evidence}` : condition.disease;
+          return li;
+        });
+        if (!conditionRows.length) {
+          const li = document.createElement('li'); li.textContent = 'No close symptom overlap found in the reference data.'; conditionRows.push(li);
+        }
+        conditions.replaceChildren(...conditionRows);
+        document.getElementById('previewSpecialties').textContent = `Specialties to consider: ${(triage.recommended_specialties || []).join(' · ')}`;
+        document.getElementById('previewDisclaimer').textContent = triage.decision_support_disclaimer;
+        const doctors = (triage.available_doctors || []).map(doctor => {
+          const li = document.createElement('li');
+          li.textContent = `Roster option: ${doctor.name} (${doctor.specialty}, ${doctor.status})`; return li;
+        });
+        document.getElementById('previewDoctors').replaceChildren(...doctors);
+      } catch (e) {
+        console.error("Triage evaluation error:", e);
+      }
+    }
+
+    async function submitPatientRegistration() {
+      const payload = buildRegistrationPayload();
+      try {
+        const res = await fetch('/api/patients', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (res.ok) {
+          closePatientModal();
+          fetchInitialData();
+        } else {
+          alert("Error registering patient. Please check required fields.");
+        }
+      } catch (e) {
+        console.error("Submission error:", e);
+      }
+    }
+  </script>
+</body>
+</html>

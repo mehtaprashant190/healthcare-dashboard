@@ -1,0 +1,11 @@
+backend/data/*.sqlite
+backend/data/*.sqlite3
+backend/data/*.sqlite-*
+backend/data/*.sqlite3-*
+backend/data/*.key
+backend/data/*.secret
+backend/.env
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.py[cod]
