@@ -45,8 +45,9 @@ else:
 
 PASSWORDS = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
 SESSION_TTL = timedelta(hours=8)
-ROLES = {"patient", "doctor", "nurse", "reception", "lab", "pharmacy", "admin"}
+ROLES = {"platform_owner", "patient", "doctor", "nurse", "reception", "lab", "pharmacy", "admin"}
 STAFF_SIGNUP_ROLES = {"doctor", "nurse", "reception", "lab", "pharmacy"}
+HOSPITAL_ROLES = {"hospital_admin", "doctor", "nurse", "reception", "lab", "pharmacy", "patient"}
 
 
 def utc_now() -> datetime:
@@ -135,9 +136,59 @@ def init_db() -> None:
           id TEXT PRIMARY KEY, user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
           patient_number TEXT NOT NULL UNIQUE, profile_cipher TEXT NOT NULL, created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS hospitals (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_hospital_memberships (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
+          role TEXT NOT NULL, status TEXT NOT NULL, approved_by TEXT REFERENCES users(id),
+          created_at TEXT NOT NULL, PRIMARY KEY(user_id,hospital_id),
+          CHECK(role IN ('hospital_admin','doctor','nurse','reception','lab','pharmacy','patient'))
+        );
+        CREATE INDEX IF NOT EXISTS membership_hospital_status_idx
+          ON user_hospital_memberships(hospital_id,status,role);
+        CREATE TABLE IF NOT EXISTS patient_hospital_links (
+          patient_id TEXT NOT NULL REFERENCES patients(id) ON DELETE CASCADE,
+          hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
+          linked_at TEXT NOT NULL, PRIMARY KEY(patient_id,hospital_id)
+        );
+        CREATE TABLE IF NOT EXISTS hospital_invitations (
+          id TEXT PRIMARY KEY, hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
+          email_key TEXT NOT NULL, email_cipher TEXT NOT NULL, role TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+          created_by TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL,
+          expires_at TEXT NOT NULL, accepted_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS support_access_grants (
+          id TEXT PRIMARY KEY, hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
+          owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          reason TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL,
+          revoked_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS support_grants_active_idx
+          ON support_access_grants(owner_id,hospital_id,expires_at,revoked_at);
+        CREATE TABLE IF NOT EXISTS hospital_settings (
+          hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
+          key TEXT NOT NULL, value_cipher TEXT NOT NULL,
+          updated_by TEXT REFERENCES users(id), updated_at TEXT NOT NULL,
+          PRIMARY KEY(hospital_id,key)
+        );
+        CREATE TABLE IF NOT EXISTS hospital_extensions (
+          hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
+          extension_key TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
+          config_cipher TEXT NOT NULL, updated_by TEXT REFERENCES users(id),
+          updated_at TEXT NOT NULL, PRIMARY KEY(hospital_id,extension_key)
+        );
         CREATE TABLE IF NOT EXISTS provider_presence (
           user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
           status TEXT NOT NULL DEFAULT 'available', updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS hospital_provider_presence (
+          user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'available', updated_at TEXT NOT NULL,
+          PRIMARY KEY(user_id,hospital_id)
         );
         CREATE TABLE IF NOT EXISTS encounters (
           id TEXT PRIMARY KEY, patient_id TEXT NOT NULL REFERENCES patients(id),
@@ -186,27 +237,101 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS validation_reviews (
           id TEXT PRIMARY KEY, case_id TEXT NOT NULL, reviewer_id TEXT NOT NULL REFERENCES users(id),
           expected_esi INTEGER NOT NULL, agrees INTEGER NOT NULL, comment_cipher TEXT NOT NULL,
-          created_at TEXT NOT NULL, UNIQUE(case_id, reviewer_id)
+          created_at TEXT NOT NULL, hospital_id TEXT REFERENCES hospitals(id),
+          UNIQUE(case_id, reviewer_id)
         );
         CREATE TABLE IF NOT EXISTS validation_cases (
           id TEXT PRIMARY KEY, created_by TEXT NOT NULL REFERENCES users(id),
-          case_cipher TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open'
+          case_cipher TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+          hospital_id TEXT REFERENCES hospitals(id)
         );
         CREATE TABLE IF NOT EXISTS audit_events (
           id TEXT PRIMARY KEY, actor_id TEXT REFERENCES users(id), actor_role TEXT,
           action TEXT NOT NULL, resource_type TEXT NOT NULL, resource_id TEXT,
-          outcome TEXT NOT NULL, created_at TEXT NOT NULL
+          outcome TEXT NOT NULL, created_at TEXT NOT NULL,
+          hospital_id TEXT REFERENCES hospitals(id)
         );
         CREATE INDEX IF NOT EXISTS audit_events_created_idx ON audit_events(created_at DESC);
         """)
+        _migrate_tenant_schema(db)
+
+
+def _migrate_tenant_schema(db: sqlite3.Connection) -> None:
+    """Add tenant boundaries to existing installations without rewriting encrypted records."""
+    for table in ("encounters", "clinical_records", "vital_observations", "orders", "payments", "alerts"):
+        columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        if "hospital_id" not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN hospital_id TEXT REFERENCES hospitals(id)")
+
+    for table in ("audit_events", "validation_reviews", "validation_cases"):
+        columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        if "hospital_id" not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN hospital_id TEXT REFERENCES hospitals(id)")
+
+    legacy_users = db.execute("SELECT id,role,status,created_at FROM users").fetchall()
+    has_tenant_data = any(row["role"] != "platform_owner" for row in legacy_users) or db.execute(
+        "SELECT 1 FROM encounters LIMIT 1"
+    ).fetchone()
+    if not has_tenant_data:
+        return
+
+    hospital = db.execute("SELECT id FROM hospitals ORDER BY created_at LIMIT 1").fetchone()
+    if hospital:
+        hospital_id = hospital["id"]
+    else:
+        hospital_id = str(uuid4())
+        db.execute(
+            "INSERT INTO hospitals(id,name,slug,status,created_at) VALUES(?,?,?,?,?)",
+            (hospital_id, "Default Hospital", "default-hospital", "active", utc_now().isoformat()),
+        )
+
+    legacy_role_map = {"admin": "hospital_admin"}
+    for row in legacy_users:
+        role = legacy_role_map.get(row["role"], row["role"])
+        if role not in HOSPITAL_ROLES:
+            if row["role"] == "admin":
+                db.execute("UPDATE users SET role='platform_owner' WHERE id=?", (row["id"],))
+            continue
+        db.execute(
+            """INSERT OR IGNORE INTO user_hospital_memberships
+               (user_id,hospital_id,role,status,created_at) VALUES(?,?,?,?,?)""",
+            (row["id"], hospital_id, role, row["status"], row["created_at"]),
+        )
+
+    for table in ("encounters", "clinical_records", "vital_observations", "orders", "payments", "alerts"):
+        db.execute(f"UPDATE {table} SET hospital_id=? WHERE hospital_id IS NULL", (hospital_id,))
+    for table in ("validation_reviews", "validation_cases"):
+        db.execute(f"UPDATE {table} SET hospital_id=? WHERE hospital_id IS NULL", (hospital_id,))
+    db.execute(
+        """INSERT OR IGNORE INTO patient_hospital_links(patient_id,hospital_id,linked_at)
+           SELECT id,?,created_at FROM patients""",
+        (hospital_id,),
+    )
+    fee = db.execute("SELECT value_cipher,updated_by,updated_at FROM settings WHERE key='visit_fee'").fetchone()
+    if fee:
+        db.execute(
+            """INSERT OR IGNORE INTO hospital_settings(hospital_id,key,value_cipher,updated_by,updated_at)
+               VALUES(?,?,?,?,?)""",
+            (hospital_id, "visit_fee", fee["value_cipher"], fee["updated_by"], fee["updated_at"]),
+        )
+    db.execute(
+        """INSERT OR IGNORE INTO hospital_provider_presence(user_id,hospital_id,status,updated_at)
+           SELECT p.user_id,?,p.status,p.updated_at FROM provider_presence p
+           JOIN user_hospital_memberships m ON m.user_id=p.user_id AND m.hospital_id=?
+           WHERE m.role='doctor'""",
+        (hospital_id, hospital_id),
+    )
 
 
 def audit(db: sqlite3.Connection, actor_id: str | None, actor_role: str | None,
           action: str, resource_type: str, resource_id: str | None = None,
-          outcome: str = "success") -> None:
+          outcome: str = "success", hospital_id: str | None = None) -> None:
     db.execute(
-        "INSERT INTO audit_events(id,actor_id,actor_role,action,resource_type,resource_id,outcome,created_at) VALUES(?,?,?,?,?,?,?,?)",
-        (str(uuid4()), actor_id, actor_role, action, resource_type, resource_id, outcome, utc_now().isoformat()),
+        """INSERT INTO audit_events
+           (id,actor_id,actor_role,action,resource_type,resource_id,outcome,created_at,hospital_id)
+           VALUES(?,?,?,?,?,?,?,?,?)""",
+        (str(uuid4()), actor_id, actor_role, action, resource_type, resource_id, outcome,
+         utc_now().isoformat(), hospital_id),
     )
 
 

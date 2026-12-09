@@ -17,9 +17,12 @@ import {
 export interface SignedInUser {
   id: string;
   email: string;
-  role: 'patient' | 'doctor' | 'nurse' | 'reception' | 'lab' | 'pharmacy' | 'admin';
+  role: 'platform_owner' | 'patient' | 'doctor' | 'nurse' | 'reception' | 'lab' | 'pharmacy' | 'admin';
   status: string;
   full_name: string;
+  hospital_id?: string;
+  hospital_name?: string;
+  memberships?: Array<{ hospital_id: string; hospital_name: string; role: string; status: string }>;
   specialty?: string;
   age?: number;
   gender?: string;
@@ -29,7 +32,8 @@ interface AuthGateProps {
   onSignedIn: (user: SignedInUser) => void;
 }
 
-type Mode = 'signin' | 'signup' | 'setup-admin';
+type HospitalOption = { id: string; name: string; slug: string };
+type Mode = 'signin' | 'signup' | 'setup-admin' | 'accept-invitation';
 
 const fieldClass =
   'w-full rounded-xl border border-slate-700/80 bg-slate-950 px-4 py-3 text-sm sm:text-base text-white placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none focus:ring-1 focus:ring-cyan-500 transition';
@@ -42,6 +46,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [name, setName] = useState('');
   const [role, setRole] = useState('patient');
+  const [hospitalId, setHospitalId] = useState(localStorage.getItem('clinic_hospital_id') || '');
+  const [hospitals, setHospitals] = useState<HospitalOption[]>([]);
+  const [invitationToken, setInvitationToken] = useState('');
   const [specialty, setSpecialty] = useState('Emergency Medicine');
   const [age, setAge] = useState('');
   const [ageMonths, setAgeMonths] = useState('');
@@ -49,6 +56,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
   const [consent, setConsent] = useState(false);
   const [adminSetupRequired, setAdminSetupRequired] = useState(false);
   const [adminSetupAvailable, setAdminSetupAvailable] = useState(false);
+  const [adminSetupCheckFailed, setAdminSetupCheckFailed] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -62,7 +70,11 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
       .catch(() => {
         setAdminSetupRequired(false);
         setAdminSetupAvailable(false);
+        setAdminSetupCheckFailed(true);
       });
+    apiRequest<HospitalOption[]>('/api/auth/hospitals')
+      .then(setHospitals)
+      .catch(() => setHospitals([]));
   }, []);
 
   const submit = async (event: React.FormEvent) => {
@@ -78,7 +90,26 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
           password,
           full_name: name,
         });
+        localStorage.removeItem('clinic_hospital_id');
         onSignedIn(result.user);
+        return;
+      }
+      if (mode === 'accept-invitation') {
+        if (password !== confirmPassword) throw new Error('The passwords do not match.');
+        const result = await apiRequest<{ status: string; email: string }>('/api/auth/accept-invitation', 'POST', {
+          token: invitationToken,
+          full_name: name,
+          password,
+          specialty,
+        });
+        setEmail(result.email);
+        setPassword('');
+        setConfirmPassword('');
+        setInvitationToken('');
+        setMode('signin');
+        setMessage(result.status === 'active'
+          ? 'Hospital administrator account created. Sign in to manage your hospital.'
+          : 'Invitation accepted. A hospital administrator must approve your staff account.');
         return;
       }
       if (mode === 'signup') {
@@ -87,6 +118,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
           password,
           full_name: name,
           role,
+          hospital_id: hospitalId,
           specialty,
           ...(role === 'patient'
             ? {
@@ -104,7 +136,13 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
           return;
         }
       }
-      const result = await apiRequest<{ user: SignedInUser }>('/api/auth/login', 'POST', { email, password });
+      const result = await apiRequest<{ user: SignedInUser }>('/api/auth/login', 'POST', {
+        email,
+        password,
+        hospital_id: hospitalId || null,
+      });
+      if (result.user.hospital_id) localStorage.setItem('clinic_hospital_id', result.user.hospital_id);
+      else localStorage.removeItem('clinic_hospital_id');
       onSignedIn(result.user);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to complete the request.');
@@ -115,6 +153,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
 
   const signInMode = mode === 'signin';
   const setupMode = mode === 'setup-admin';
+  const invitationMode = mode === 'accept-invitation';
 
   return (
     <main className="relative flex min-h-screen w-full flex-col justify-between overflow-x-hidden bg-slate-950 px-4 py-8 sm:px-6 lg:px-12 text-slate-100">
@@ -219,19 +258,23 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                     {signInMode
                       ? 'Sign In to Workspace'
                       : setupMode
-                      ? 'First Administrator Setup'
+                      ? 'Platform Owner Setup'
+                      : invitationMode
+                      ? 'Accept Hospital Invitation'
                       : 'Create New Account'}
                   </h3>
                   <p className="mt-1 text-xs sm:text-sm text-slate-400">
                     {setupMode
-                      ? 'One-time setup for this local installation.'
+                      ? 'One-time setup for the application owner.'
                       : signInMode
                       ? 'Access clinical records, orders, and real-time queues.'
+                      : invitationMode
+                      ? 'Use the secure invitation token from your hospital.'
                       : 'Register as clinical staff or emergency patient.'}
                   </p>
                 </div>
 
-                {!setupMode && (
+                {!setupMode && !invitationMode && (
                   <div className="flex rounded-xl bg-slate-950 p-1 border border-slate-800 self-start sm:self-auto">
                     <button
                       type="button"
@@ -352,7 +395,42 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                             />
                           </div>
                         )}
+                        {invitationMode && (
+                          <div>
+                            <label className={labelClass}>Invitation token</label>
+                            <input
+                              required
+                              autoComplete="one-time-code"
+                              value={invitationToken}
+                              onChange={e => setInvitationToken(e.target.value)}
+                              placeholder="Paste the invitation token"
+                              className={fieldClass}
+                            />
+                          </div>
+                        )}
                       </>
+                    )}
+
+                    {(mode === 'signup' || signInMode) && (
+                      <div>
+                        <label className={labelClass}>Hospital</label>
+                        <select
+                          required={mode === 'signup'}
+                          value={hospitalId}
+                          onChange={e => setHospitalId(e.target.value)}
+                          className={fieldClass}
+                        >
+                          {signInMode && <option value="">Platform owner / choose later</option>}
+                          {hospitals.map(hospital => (
+                            <option key={hospital.id} value={hospital.id}>{hospital.name}</option>
+                          ))}
+                        </select>
+                        {!hospitals.length && (
+                          <p className="mt-1 text-xs text-amber-300">
+                            No hospitals are active yet. The platform owner must create one first.
+                          </p>
+                        )}
+                      </div>
                     )}
                   </>
                 )}
@@ -360,12 +438,12 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                 <div>
                   <label className={labelClass}>Email address</label>
                   <input
-                    required
+                    required={!invitationMode}
                     type="email"
                     autoComplete="email"
                     value={email}
                     onChange={e => setEmail(e.target.value)}
-                    placeholder="clinician@hospital.test or patient@example.com"
+                    placeholder={invitationMode ? 'The invitation email (optional)' : 'clinician@hospital.test or patient@example.com'}
                     className={fieldClass}
                   />
                 </div>
@@ -389,7 +467,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                   )}
                 </div>
 
-                {setupMode && (
+                {(setupMode || invitationMode) && (
                   <div>
                     <label className={labelClass}>Confirm password</label>
                     <input
@@ -450,10 +528,26 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                     : signInMode
                     ? 'Sign In to Workspace'
                     : setupMode
-                    ? 'Create First Administrator'
+                    ? 'Create Platform Owner'
+                    : invitationMode
+                    ? 'Accept Invitation'
                     : 'Complete Registration'}
                 </button>
               </form>
+
+              {signInMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('accept-invitation');
+                    setError('');
+                    setMessage('');
+                  }}
+                  className="mt-3 w-full rounded-xl border border-slate-700 py-2.5 text-sm font-semibold text-slate-300 hover:bg-slate-800 transition"
+                >
+                  Accept a hospital invitation
+                </button>
+              )}
 
               {signInMode && adminSetupRequired && adminSetupAvailable && (
                 <button
@@ -465,8 +559,14 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                   }}
                   className="mt-4 w-full rounded-xl border border-cyan-500/40 bg-cyan-950/20 py-2.5 text-sm font-semibold text-cyan-300 hover:bg-cyan-900/30 transition"
                 >
-                  First-Time Setup: Create Administrator
+                  First-Time Setup: Create Platform Owner
                 </button>
+              )}
+
+              {signInMode && adminSetupCheckFailed && (
+                <p role="status" className="mt-4 rounded-xl border border-amber-700/70 bg-amber-950/30 p-3 text-xs leading-relaxed text-amber-200">
+                  The app could not check administrator setup. Refresh this page. If no administrator can sign in, ask the local system operator to run the recovery command in the README.
+                </p>
               )}
 
               {setupMode && (
@@ -486,9 +586,9 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
               <p className="mt-6 border-t border-slate-800/80 pt-4 text-xs leading-relaxed text-slate-500">
                 {adminSetupRequired
                   ? adminSetupAvailable
-                    ? 'No administrator exists yet. Create the initial administrator account here to approve subsequent staff registrations.'
-                    : 'First administrator setup must be conducted by the system operator.'
-                  : 'Patient accounts activate instantly. Doctor, Nurse, and Staff registrations require administrator approval before operational clinical workspace access is granted.'}
+                    ? 'No platform owner exists yet. Create the initial owner account, then create hospitals and invite their administrators.'
+                    : 'No platform owner exists, but web setup is unavailable. Ask the system operator to run the recovery command in the README.'
+                    : 'Patient accounts activate instantly. Hospital staff registrations require approval from their hospital administrator.'}
               </p>
             </div>
           </section>

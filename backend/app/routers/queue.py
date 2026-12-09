@@ -4,9 +4,13 @@ from pydantic import BaseModel, Field
 
 from app.models.patient import Patient, PatientStatus, UrgencyLevel, PatientTriageUpdateRequest
 from app.services.simulation_service import simulation_service
-from app.routers.auth import require_roles
+from app.routers.auth import require_simulation_workspace
 
-router = APIRouter(prefix="/api/queue", tags=["Dynamic Priority Queue"], dependencies=[Depends(require_roles("admin", "nurse", "reception"))])
+router = APIRouter(
+    prefix="/api/queue",
+    tags=["Dynamic Priority Queue"],
+    dependencies=[Depends(require_simulation_workspace)],
+)
 
 
 class PriorityOverrideRequest(BaseModel):

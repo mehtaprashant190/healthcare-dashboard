@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional
 from datetime import datetime
 from enum import Enum
@@ -21,15 +21,24 @@ class PatientStatus(str, Enum):
 
 
 class VitalSigns(BaseModel):
-    heart_rate: int = Field(..., ge=30, le=250, description="Heart rate in beats per minute")
-    blood_pressure_sys: int = Field(..., ge=50, le=280, description="Systolic blood pressure (mmHg)")
-    blood_pressure_dia: int = Field(..., ge=30, le=180, description="Diastolic blood pressure (mmHg)")
-    respiratory_rate: int = Field(..., ge=6, le=60, description="Respiratory rate in breaths per minute")
-    oxygen_saturation: float = Field(..., ge=50.0, le=100.0, description="SpO2 percentage")
-    temperature_c: float = Field(..., ge=32.0, le=43.0, description="Body temperature in Celsius")
+    heart_rate: int = Field(..., ge=0, le=300, description="Heart rate in beats per minute")
+    blood_pressure_sys: int = Field(..., ge=0, le=300, description="Systolic blood pressure (mmHg)")
+    blood_pressure_dia: int = Field(..., ge=0, le=200, description="Diastolic blood pressure (mmHg)")
+    respiratory_rate: int = Field(..., ge=0, le=100, description="Respiratory rate in breaths per minute")
+    oxygen_saturation: float = Field(..., ge=0.0, le=100.0, description="SpO2 percentage (0-100%)")
+    temperature_c: float = Field(..., ge=25.0, le=45.0, description="Body temperature in Celsius")
     pain_level: int = Field(0, ge=0, le=10, description="Patient pain rating scale 0-10")
     consciousness_level: str = Field("Alert", description="AVPU scale: Alert, Voice, Pain, Unresponsive")
     supplemental_oxygen: bool = Field(False, description="Whether the patient is receiving supplemental oxygen")
+
+    @field_validator("pain_level", mode="before")
+    @classmethod
+    def clamp_pain_level(cls, v: object) -> int:
+        try:
+            val = int(v)  # type: ignore[arg-type]
+            return max(0, min(10, val))
+        except (ValueError, TypeError):
+            return 0
 
 
 class RiskFactors(BaseModel):

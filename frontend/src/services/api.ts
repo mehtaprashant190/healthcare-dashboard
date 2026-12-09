@@ -1,4 +1,5 @@
 import { Patient, Doctor, KPISummary, SimulationConfig, TriageAssessment } from '../types';
+import { formatErrorDetail } from './clinicApi';
 
 const API_BASE = (import.meta as any).env?.VITE_API_URL || '';
 
@@ -31,7 +32,11 @@ export async function evaluateTriage(payload: any): Promise<TriageAssessment> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail ? formatErrorDetail(data.detail) : `Triage evaluation failed (${res.status})`);
+  }
+  return data;
 }
 
 export async function registerPatient(payload: any): Promise<Patient> {
@@ -40,7 +45,11 @@ export async function registerPatient(payload: any): Promise<Patient> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail ? formatErrorDetail(data.detail) : `Patient registration failed (${res.status})`);
+  }
+  return data;
 }
 
 export async function updateSimulationConfig(config: Partial<SimulationConfig>): Promise<SimulationConfig> {

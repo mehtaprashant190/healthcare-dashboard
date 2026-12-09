@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backendDir = Join-Path $projectRoot 'backend'
 $frontendDir = Join-Path $projectRoot 'frontend'
-$expectedVersion = '2.1.0'
+$expectedVersion = '2.1.1'
 
 function Show-LaunchError([string] $message) {
     Add-Type -AssemblyName PresentationFramework

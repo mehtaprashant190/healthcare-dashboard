@@ -9,26 +9,46 @@ from uuid import uuid4
 from app.services.secure_store import audit, decrypt_json, encrypt_json, utc_now
 
 
-def create_patient_profile(db: Connection, user_id: str, profile: dict[str, Any], now: str | None = None) -> str:
+def create_patient_profile(
+    db: Connection, user_id: str, profile: dict[str, Any], hospital_id: str | None = None,
+    now: str | None = None,
+) -> str:
     patient_id = str(uuid4())
     patient_number = f"PT-{patient_id[:8].upper()}"
     db.execute("INSERT INTO patients(id,user_id,patient_number,profile_cipher,created_at) VALUES(?,?,?,?,?)",
                (patient_id, user_id, patient_number, encrypt_json(profile), now or utc_now().isoformat()))
+    if hospital_id:
+        db.execute(
+            "INSERT INTO patient_hospital_links(patient_id,hospital_id,linked_at) VALUES(?,?,?)",
+            (patient_id, hospital_id, now or utc_now().isoformat()),
+        )
     return patient_id
 
 
-def patient_for_user(db: Connection, user_id: str) -> Row | None:
-    return db.execute("SELECT * FROM patients WHERE user_id=?", (user_id,)).fetchone()
+def patient_for_user(db: Connection, user_id: str, hospital_id: str) -> Row | None:
+    return db.execute(
+        """SELECT p.* FROM patients p
+           JOIN patient_hospital_links l ON l.patient_id=p.id
+           WHERE p.user_id=? AND l.hospital_id=?""",
+        (user_id, hospital_id),
+    ).fetchone()
 
 
-def get_patient(db: Connection, patient_id: str) -> Row | None:
-    return db.execute("SELECT * FROM patients WHERE id=?", (patient_id,)).fetchone()
+def get_patient(db: Connection, patient_id: str, hospital_id: str) -> Row | None:
+    return db.execute(
+        """SELECT p.* FROM patients p JOIN patient_hospital_links l ON l.patient_id=p.id
+           WHERE p.id=? AND l.hospital_id=?""",
+        (patient_id, hospital_id),
+    ).fetchone()
 
 
-def available_doctors(db: Connection) -> list[dict[str, Any]]:
+def available_doctors(db: Connection, hospital_id: str) -> list[dict[str, Any]]:
     rows = db.execute("""SELECT u.id,u.profile_cipher,p.status FROM users u
-                        LEFT JOIN provider_presence p ON p.user_id=u.id
-                        WHERE u.role='doctor' AND u.status='active'""").fetchall()
+                        LEFT JOIN hospital_provider_presence p
+                          ON p.user_id=u.id AND p.hospital_id=?
+                        JOIN user_hospital_memberships m ON m.user_id=u.id
+                        WHERE m.hospital_id=? AND m.role='doctor' AND m.status='active'
+                          AND u.status='active'""", (hospital_id, hospital_id)).fetchall()
     doctors = []
     for row in rows:
         profile = decrypt_json(row["profile_cipher"])
@@ -45,7 +65,7 @@ def assigned_to_encounter(db: Connection, user: dict[str, Any], encounter: Row) 
 
 def serialize_encounter(db: Connection, row: Row, *, include_clinical: bool) -> dict[str, Any]:
     patient = db.execute("SELECT patient_number FROM patients WHERE id=?", (row["patient_id"],)).fetchone()
-    doctors = {d["id"]: d for d in available_doctors(db)}
+    doctors = {d["id"]: d for d in available_doctors(db, row["hospital_id"])}
     answer = {
         "id": row["id"], "patient_id": row["patient_id"],
         "patient_number": patient["patient_number"] if patient else "",
@@ -66,14 +86,14 @@ def serialize_encounter(db: Connection, row: Row, *, include_clinical: bool) -> 
     return answer
 
 
-def wait_estimates(db: Connection) -> list[dict[str, Any]]:
-    doctors = available_doctors(db)
+def wait_estimates(db: Connection, hospital_id: str) -> list[dict[str, Any]]:
+    doctors = available_doctors(db, hospital_id)
     estimates = []
     for doctor in doctors:
         counts = db.execute("""SELECT COUNT(*) AS n FROM encounters
-                               WHERE status IN ('waiting','attended','in_consultation')
+                               WHERE hospital_id=? AND status IN ('waiting','attended','in_consultation')
                                AND (assigned_doctor_id=? OR (assigned_doctor_id IS NULL AND requested_doctor_id=?))""",
-                            (doctor["id"], doctor["id"])).fetchone()["n"]
+                            (hospital_id, doctor["id"], doctor["id"])).fetchone()["n"]
         estimates.append({**doctor, "patients_ahead": counts,
                           "estimated_wait_min": counts * 20 if doctor["status"] == "available" else None})
     return estimates
@@ -86,15 +106,16 @@ def encounter_wait_estimate(db: Connection, encounter: Row) -> tuple[int | None,
     provider_id = encounter["assigned_doctor_id"] or encounter["requested_doctor_id"]
     if not provider_id:
         return None, None
-    provider = next((doctor for doctor in available_doctors(db) if doctor["id"] == provider_id), None)
+    hospital_id = encounter["hospital_id"]
+    provider = next((doctor for doctor in available_doctors(db, hospital_id) if doctor["id"] == provider_id), None)
     if not provider or provider["status"] != "available":
         return None, None
     rows = db.execute(
         """SELECT id,queue_priority,created_at FROM encounters
-           WHERE status IN ('waiting','attended','in_consultation')
+           WHERE hospital_id=? AND status IN ('waiting','attended','in_consultation')
              AND (assigned_doctor_id=? OR (assigned_doctor_id IS NULL AND requested_doctor_id=?))
            ORDER BY queue_priority DESC,created_at ASC""",
-        (provider_id, provider_id),
+        (hospital_id, provider_id, provider_id),
     ).fetchall()
     ahead = sum(1 for row in rows if row["id"] != encounter["id"] and
                 (row["queue_priority"] > encounter["queue_priority"] or
@@ -103,7 +124,10 @@ def encounter_wait_estimate(db: Connection, encounter: Row) -> tuple[int | None,
 
 
 def audit_read(db: Connection, user: dict, resource_type: str, resource_id: str) -> None:
-    audit(db, user["id"], user["role"], f"{resource_type}.read", resource_type, resource_id)
+    audit(
+        db, user["id"], user["role"], f"{resource_type}.read", resource_type, resource_id,
+        hospital_id=user.get("hospital_id"),
+    )
 
 
 def serialize_order(row: Row) -> dict[str, Any]:

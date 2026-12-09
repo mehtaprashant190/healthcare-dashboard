@@ -54,7 +54,7 @@ async def websocket_endpoint(websocket: WebSocket):
     KPI updates, and simulation ticks directly to the React dashboard.
     """
     user = session_user(websocket.cookies.get("clinic_session"))
-    if not user or user["role"] not in {"doctor", "nurse", "reception", "admin"}:
+    if not user or user["role"] != "platform_owner":
         await websocket.close(code=1008)
         return
     await ws_manager.connect(websocket)

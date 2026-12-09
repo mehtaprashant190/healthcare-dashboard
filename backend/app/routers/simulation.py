@@ -4,9 +4,13 @@ from typing import Optional
 
 from app.models.simulation import SimulationConfig
 from app.services.simulation_service import simulation_service
-from app.routers.auth import require_roles
+from app.routers.auth import require_simulation_workspace
 
-router = APIRouter(prefix="/api/simulation", tags=["Simulation Engine Controls"], dependencies=[Depends(require_roles("admin"))])
+router = APIRouter(
+    prefix="/api/simulation",
+    tags=["Simulation Engine Controls"],
+    dependencies=[Depends(require_simulation_workspace)],
+)
 
 
 class UpdateSimulationConfigRequest(BaseModel):

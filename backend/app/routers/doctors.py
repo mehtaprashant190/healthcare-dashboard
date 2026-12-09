@@ -3,9 +3,13 @@ from typing import List
 from app.models.doctor import Doctor, DoctorStatus, DoctorStatusUpdate
 from app.models.patient import PatientStatus
 from app.services.simulation_service import simulation_service
-from app.routers.auth import require_roles
+from app.routers.auth import require_simulation_workspace
 
-router = APIRouter(prefix="/api/doctors", tags=["Doctor Availability & Workload"], dependencies=[Depends(require_roles("admin"))])
+router = APIRouter(
+    prefix="/api/doctors",
+    tags=["Doctor Availability & Workload"],
+    dependencies=[Depends(require_simulation_workspace)],
+)
 
 
 @router.get("", response_model=List[Doctor])

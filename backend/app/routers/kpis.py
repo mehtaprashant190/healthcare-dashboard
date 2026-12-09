@@ -1,9 +1,13 @@
 from fastapi import APIRouter, Depends
 from app.models.simulation import KPISummary
 from app.services.simulation_service import simulation_service
-from app.routers.auth import require_roles
+from app.routers.auth import require_simulation_workspace
 
-router = APIRouter(prefix="/api/kpis", tags=["KPIs"], dependencies=[Depends(require_roles("admin", "nurse", "reception"))])
+router = APIRouter(
+    prefix="/api/kpis",
+    tags=["KPIs"],
+    dependencies=[Depends(require_simulation_workspace)],
+)
 
 
 @router.get("", response_model=KPISummary)

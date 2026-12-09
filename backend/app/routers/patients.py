@@ -11,9 +11,13 @@ from app.models.patient import (
 from app.services.triage_ai import AITriageEngine
 from app.services.simulation_service import simulation_service
 from app.models.doctor import DoctorStatus
-from app.routers.auth import get_current_user, require_roles
+from app.routers.auth import get_current_user, require_simulation_roles, require_simulation_workspace
 
-router = APIRouter(prefix="/api/patients", tags=["Patients & AI Triage"], dependencies=[Depends(get_current_user)])
+router = APIRouter(
+    prefix="/api/patients",
+    tags=["Patients & AI Triage"],
+    dependencies=[Depends(get_current_user), Depends(require_simulation_workspace)],
+)
 
 
 def _add_available_doctors(assessment: TriageAssessment) -> TriageAssessment:
@@ -37,7 +41,7 @@ def _add_available_doctors(assessment: TriageAssessment) -> TriageAssessment:
 
 
 @router.post("/triage", response_model=TriageAssessment)
-def evaluate_triage(request: PatientRegistrationRequest, user: dict = Depends(require_roles("patient", "doctor", "nurse"))):
+def evaluate_triage(request: PatientRegistrationRequest, user: dict = Depends(require_simulation_roles("patient", "doctor", "nurse"))):
     """
     AI Triage Evaluation endpoint for the New Patient Registration Modal.
     Analyzes patient complaints, symptom tags, vitals (NEWS2 score),
@@ -49,7 +53,7 @@ def evaluate_triage(request: PatientRegistrationRequest, user: dict = Depends(re
 
 
 @router.post("", response_model=Patient)
-async def register_patient(request: PatientRegistrationRequest, user: dict = Depends(require_roles("doctor", "nurse", "reception", "admin"))):
+async def register_patient(request: PatientRegistrationRequest, user: dict = Depends(require_simulation_roles("doctor", "nurse", "reception", "admin"))):
     """
     Registers a new patient, performs AI triage assessment,
     calculates initial dynamic priority score, adds them to the queue,
@@ -68,7 +72,7 @@ async def register_patient(request: PatientRegistrationRequest, user: dict = Dep
 
 
 @router.get("", response_model=List[Patient])
-def list_patients(user: dict = Depends(require_roles("doctor", "nurse", "admin"))):
+def list_patients(user: dict = Depends(require_simulation_roles("doctor", "nurse", "admin"))):
     """
     Retrieves all patients currently in the system.
     """
@@ -76,7 +80,7 @@ def list_patients(user: dict = Depends(require_roles("doctor", "nurse", "admin")
 
 
 @router.get("/{patient_id}", response_model=Patient)
-def get_patient(patient_id: str, user: dict = Depends(require_roles("doctor", "nurse", "admin"))):
+def get_patient(patient_id: str, user: dict = Depends(require_simulation_roles("doctor", "nurse", "admin"))):
     """
     Retrieves a single patient by ID.
     """
@@ -96,7 +100,7 @@ def get_patient(patient_id: str, user: dict = Depends(require_roles("doctor", "n
 async def update_patient_triage_status(
     patient_id: str,
     request: PatientTriageUpdateRequest,
-    user: dict = Depends(require_roles("doctor", "nurse", "reception", "admin")),
+    user: dict = Depends(require_simulation_roles("doctor", "nurse", "reception", "admin")),
 ):
     """
     Updates a patient's triage status, urgency classification, ESI level,

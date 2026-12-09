@@ -22,6 +22,7 @@ from app.services.secure_store import connect
 
 
 PASSWORD = "Correct-Horse-Clinic-42!"
+HOSPITAL_ID = ""
 VITALS = {
     "heart_rate": 80,
     "blood_pressure_sys": 120,
@@ -37,7 +38,7 @@ VITALS = {
 def signup(client: TestClient, role: str, email: str, **extra) -> None:
     response = client.post("/api/auth/signup", json={
         "email": email, "password": PASSWORD, "full_name": f"Test {role.title()}",
-        "role": role, "consent": True, **extra,
+        "role": role, "consent": True, "hospital_id": HOSPITAL_ID, **extra,
     })
     assert response.status_code == 201, response.text
 
@@ -52,6 +53,7 @@ def login(client: TestClient, email: str) -> dict[str, str]:
 
 
 def run_suite() -> None:
+    global HOSPITAL_ID
     with TestClient(app) as client:
         print("Checking dashboard and unauthenticated access controls...")
         assert client.get("/").status_code == 200
@@ -71,10 +73,59 @@ def run_suite() -> None:
         assert client.post("/api/auth/bootstrap-admin", json={
             "email": "second-admin@example.test", "password": PASSWORD, "full_name": "Second Admin",
         }).status_code == 409
+        with connect() as db:
+            db.execute("UPDATE users SET status='disabled' WHERE role='platform_owner' AND email_key=(SELECT email_key FROM users WHERE role='platform_owner' LIMIT 1)")
+        assert client.get("/api/auth/setup-status").json()["setup_required"] is True
+        recovered = client.post("/api/auth/bootstrap-admin", json={
+            "email": "recovered-admin@example.test", "password": PASSWORD, "full_name": "Recovered Admin",
+        })
+        assert recovered.status_code == 201, recovered.text
+        admin_token = recovered.cookies.get("clinic_session")
+        assert admin_token
+        client.cookies.clear()
+        admin = {"clinic_session": admin_token}
+        assert client.get("/api/auth/setup-status").json()["setup_required"] is False
         assert client.post("/api/auth/signup", json={
             "email": "public-admin@example.test", "password": PASSWORD,
             "full_name": "Public Admin", "role": "admin", "consent": True,
         }).status_code == 422
+        owner = {"clinic_session": admin_token}
+        hospital_response = client.post("/api/auth/platform/hospitals", cookies=owner, json={
+            "name": "Northside Hospital", "slug": "northside",
+        })
+        assert hospital_response.status_code == 201, hospital_response.text
+        HOSPITAL_ID = hospital_response.json()["id"]
+        second_hospital = client.post("/api/auth/platform/hospitals", cookies=owner, json={
+            "name": "Eastside Hospital", "slug": "eastside",
+        })
+        assert second_hospital.status_code == 201, second_hospital.text
+        second_hospital_id = second_hospital.json()["id"]
+        invitation = client.post(f"/api/auth/platform/hospitals/{HOSPITAL_ID}/invitations", cookies=owner, json={
+            "email": "hospital-admin@example.test", "role": "hospital_admin",
+        })
+        assert invitation.status_code == 201, invitation.text
+        accepted = client.post("/api/auth/accept-invitation", json={
+            "token": invitation.json()["token"], "full_name": "Hospital Administrator",
+            "password": PASSWORD,
+        })
+        assert accepted.status_code == 201 and accepted.json()["status"] == "active"
+        admin = login(client, "hospital-admin@example.test")
+        second_invitation = client.post(
+            f"/api/auth/platform/hospitals/{second_hospital_id}/invitations",
+            cookies=owner,
+            json={"email": "eastside-admin@example.test", "role": "hospital_admin"},
+        )
+        assert second_invitation.status_code == 201, second_invitation.text
+        second_accepted = client.post("/api/auth/accept-invitation", json={
+            "token": second_invitation.json()["token"], "full_name": "Eastside Administrator",
+            "password": PASSWORD,
+        })
+        assert second_accepted.status_code == 201
+        second_admin = login(client, "eastside-admin@example.test")
+        hospitals = client.get("/api/auth/platform/hospitals", cookies=owner)
+        assert hospitals.status_code == 200 and {row["id"] for row in hospitals.json()} == {
+            HOSPITAL_ID, second_hospital_id,
+        }
 
         print("Checking signup, staff approval, and role-based sessions...")
         signup(client, "patient", "patient@example.test", age=35, gender="Other")
@@ -95,7 +146,21 @@ def run_suite() -> None:
         assert unassigned.status_code == 201, unassigned.text
         assert unassigned.json()["encounter"]["requested_doctor_id"] is None
         assert client.get("/api/clinic/my/encounters", cookies=patient_before_roster).json()[0]["estimated_wait_min"] is None
-        admin = login(client, "admin@example.test")
+        admin = login(client, "hospital-admin@example.test")
+        extension_update = client.put(
+            "/api/clinic/settings/extensions/sample-plugin",
+            cookies=admin,
+            json={"enabled": True, "config": {"feature": "enabled", "limit": 4}},
+        )
+        assert extension_update.status_code == 200, extension_update.text
+        extensions = client.get("/api/clinic/settings/extensions", cookies=admin)
+        assert extensions.status_code == 200
+        assert extensions.json() == [{
+            "key": "sample-plugin",
+            "enabled": True,
+            "config": {"feature": "enabled", "limit": 4},
+            "updated_at": extension_update.json()["updated_at"],
+        }]
         pending = client.get("/api/auth/pending-staff", cookies=admin).json()
         assert {row["role"] for row in pending} >= {"doctor", "lab", "nurse", "pharmacy", "reception"}
         doctor_user = next(row for row in pending if row["role"] == "doctor")
@@ -143,6 +208,43 @@ def run_suite() -> None:
         encounter = response.json()["encounter"]
         encounter_id, patient_id = encounter["id"], encounter["patient_id"]
         assert encounter["status"] == "waiting"
+        assert client.get("/api/clinic/queue", cookies=second_admin).json() == []
+        assert client.get(f"/api/clinic/encounters/{encounter_id}", cookies=second_admin).status_code == 404
+        assert client.get(f"/api/clinic/patients/{patient_id}/history", cookies=second_admin).status_code == 404
+        assert client.get(
+            f"/api/clinic/patients/{patient_id}/history",
+            cookies=owner,
+            headers={"X-Hospital-ID": HOSPITAL_ID},
+        ).status_code == 403
+        support = client.post(
+            f"/api/auth/platform/hospitals/{HOSPITAL_ID}/support-access",
+            cookies=owner,
+            json={"reason": "Investigating a reported data display defect", "duration_minutes": 5},
+        )
+        assert support.status_code == 201, support.text
+        support_history = client.get(
+            f"/api/clinic/patients/{patient_id}/history",
+            cookies=owner,
+            headers={"X-Hospital-ID": HOSPITAL_ID},
+        )
+        assert support_history.status_code == 200, support_history.text
+        support_events = client.get(
+            "/api/clinic/admin/audit-events",
+            cookies=admin,
+        ).json()
+        assert any(
+            event["actor_role"] == "support" and event["action"] == "patient_history.read"
+            for event in support_events
+        )
+        assert client.delete(
+            f"/api/auth/platform/support-access/{support.json()['id']}",
+            cookies=owner,
+        ).status_code == 200
+        assert client.get(
+            f"/api/clinic/patients/{patient_id}/history",
+            cookies=owner,
+            headers={"X-Hospital-ID": HOSPITAL_ID},
+        ).status_code == 403
         my_visits = client.get("/api/clinic/my/encounters", cookies=patient).json()
         assert my_visits[0]["estimated_wait_min"] == 0 and my_visits[0]["patients_ahead"] == 0
         by_doctor = client.get("/api/clinic/queues", cookies=patient).json()
@@ -253,65 +355,13 @@ def run_suite() -> None:
         events = client.get("/api/clinic/admin/audit-events", cookies=admin)
         assert events.status_code == 200 and len(events.json()) > 0
 
-        print("Checking patient triage status updates via /api/patients and /api/queue...")
-        # Unauthenticated access check
+        print("Checking shared simulator isolation and tenant-scoped triage updates...")
         assert client.patch("/api/patients/PT-9999/triage-status", json={"status": "Triage Review"}).status_code == 401
         assert client.patch("/api/patients/PT-9999/triage-status", cookies=patient, json={"status": "Triage Review"}).status_code == 403
+        assert client.get("/api/queue", cookies=nurse).status_code == 403
+        assert client.get("/api/doctors", cookies=admin).status_code == 403
+        assert client.get("/api/kpis", cookies=nurse).status_code == 403
 
-        # Register a patient in the simulation/ED queue
-        reg_response = client.post("/api/patients", cookies=nurse, json={
-            "name": "Jane Doe",
-            "age": 45,
-            "gender": "Female",
-            "chief_complaint": "Acute severe shortness of breath",
-            "symptoms": ["Shortness of Breath", "Chest Pain"],
-            "vitals": VITALS,
-            "risk_factors": {},
-        })
-        assert reg_response.status_code == 200, reg_response.text
-        created_pt = reg_response.json()
-        pt_id = created_pt["id"]
-        assert created_pt["status"] == "Waiting"
-
-        # Update triage status via PATCH /api/patients/{patient_id}/triage-status
-        update_resp = client.patch(f"/api/patients/{pt_id}/triage-status", cookies=doctor, json={
-            "status": "Triage Review",
-            "esi_level": 2,
-            "priority_score": 88.5,
-            "notes": "Escalated by clinician upon bedside re-assessment",
-        })
-        assert update_resp.status_code == 200, update_resp.text
-        updated_data = update_resp.json()
-        assert updated_data["status"] == "Triage Review"
-        assert updated_data["triage"]["esi_level"] == 2
-        assert updated_data["triage"]["urgency_category"] == "Emergent"
-        assert updated_data["triage"]["priority_score"] == 88.5
-        assert updated_data["dynamic_priority"] == 88.5
-        assert any("Escalated by clinician" in r for r in updated_data["triage"]["ai_reasoning"])
-
-        # Test PUT and status alias
-        put_resp = client.put(f"/api/patients/{pt_id}/status", cookies=nurse, json={
-            "triage_status": "Waiting",
-            "esi_level": 1,
-        })
-        assert put_resp.status_code == 200, put_resp.text
-        assert put_resp.json()["status"] == "Waiting"
-        assert put_resp.json()["triage"]["esi_level"] == 1
-        assert put_resp.json()["triage"]["urgency_category"] == "Resuscitation"
-
-        # Non-existent patient 404
-        assert client.patch("/api/patients/PT-NONEXISTENT/triage-status", cookies=doctor, json={"status": "Waiting"}).status_code == 404
-
-        # Check queue router triage update endpoint as well
-        queue_update_resp = client.patch(f"/api/queue/{pt_id}/triage-status", cookies=nurse, json={
-            "status": "Triage Review",
-            "priority_score": 92.0,
-        })
-        assert queue_update_resp.status_code == 200, queue_update_resp.text
-        assert queue_update_resp.json()["status"] == "Triage Review"
-        assert queue_update_resp.json()["dynamic_priority"] == 92.0
-
-        # Check encounter triage-status update endpoint in /api/clinic
         enc_triage = client.patch(f"/api/clinic/encounters/{encounter_id}/triage-status", cookies=doctor, json={
             "status": "in_consultation",
             "esi_level": 2,
@@ -322,6 +372,72 @@ def run_suite() -> None:
         assert enc_triage.json()["status"] == "in_consultation"
         assert enc_triage.json()["esi_level"] == 2
         assert enc_triage.json()["priority_score"] == 85.0
+
+        print("Checking cross-hospital membership and patient record isolation...")
+        existing_staff_invitation = client.post(
+            f"/api/auth/platform/hospitals/{second_hospital_id}/invitations",
+            cookies=owner,
+            json={"email": "doctor@example.test", "role": "doctor"},
+        )
+        assert existing_staff_invitation.status_code == 201, existing_staff_invitation.text
+        existing_staff_acceptance = client.post(
+            "/api/auth/accept-invitation/existing",
+            cookies=doctor,
+            json={"token": existing_staff_invitation.json()["token"]},
+        )
+        assert existing_staff_acceptance.status_code == 201
+        assert existing_staff_acceptance.json()["status"] == "pending"
+        second_hospital_pending = client.get("/api/auth/pending-staff", cookies=second_admin)
+        assert second_hospital_pending.status_code == 200
+        second_hospital_doctor = next(
+            row for row in second_hospital_pending.json() if row["email"] == "doctor@example.test"
+        )
+        assert client.post(
+            f"/api/auth/staff/{second_hospital_doctor['id']}/decision",
+            cookies=second_admin,
+            json={"decision": "approve"},
+        ).status_code == 200
+        second_hospital_login = client.post("/api/auth/login", json={
+            "email": "doctor@example.test", "password": PASSWORD,
+            "hospital_id": second_hospital_id,
+        })
+        assert second_hospital_login.status_code == 200, second_hospital_login.text
+        second_hospital_doctor_session = {
+            "clinic_session": second_hospital_login.cookies.get("clinic_session")
+        }
+        assert client.get(
+            "/api/clinic/queue",
+            cookies=second_hospital_doctor_session,
+            headers={"X-Hospital-ID": second_hospital_id},
+        ).json() == []
+
+        patient_role_invitation = client.post(
+            f"/api/auth/platform/hospitals/{second_hospital_id}/invitations",
+            cookies=owner,
+            json={"email": "patient@example.test", "role": "doctor"},
+        )
+        assert patient_role_invitation.status_code == 409
+        assert client.post(
+            "/api/auth/join-hospital",
+            cookies=patient,
+            json={"hospital_id": second_hospital_id},
+        ).status_code == 201
+        second_hospital_patient_login = client.post("/api/auth/login", json={
+            "email": "patient@example.test", "password": PASSWORD,
+            "hospital_id": second_hospital_id,
+        })
+        assert second_hospital_patient_login.status_code == 200, second_hospital_patient_login.text
+        second_hospital_patient = {
+            "clinic_session": second_hospital_patient_login.cookies.get("clinic_session")
+        }
+        assert client.get(
+            "/api/clinic/my/encounters",
+            cookies=second_hospital_patient,
+            headers={"X-Hospital-ID": second_hospital_id},
+        ).json() == []
+        platform_audit = client.get("/api/auth/platform/audit-events", cookies=owner)
+        assert platform_audit.status_code == 200
+        assert any(event["action"] == "hospital.create" for event in platform_audit.json())
 
         print("All current role-based healthcare workflow checks passed.")
 

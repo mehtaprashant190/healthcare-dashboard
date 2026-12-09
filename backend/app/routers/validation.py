@@ -51,18 +51,27 @@ def create_case(payload: CaseCreate, user: dict = Depends(require_roles("doctor"
     with connect() as db:
         db.execute("INSERT INTO validation_cases(id,created_by,case_cipher,created_at) VALUES(?,?,?,?)",
                    (case_id, user["id"], encrypt_json(case), now))
-        audit(db, user["id"], user["role"], "validation.case.create", "validation_case", case_id)
+        db.execute("UPDATE validation_cases SET hospital_id=? WHERE id=?", (user["hospital_id"], case_id))
+        audit(db, user["id"], user["role"], "validation.case.create", "validation_case", case_id,
+              hospital_id=user["hospital_id"])
     return {"id": case_id, "status": "open", "message": "Review case stored. It is not evidence of clinical validation until independently reviewed."}
 
 
 @router.get("/cases")
 def list_cases(user: dict = Depends(require_roles("doctor", "admin"))):
     with connect() as db:
-        rows = db.execute("SELECT * FROM validation_cases WHERE status='open' ORDER BY created_at DESC LIMIT 200").fetchall()
+        rows = db.execute(
+            """SELECT * FROM validation_cases WHERE hospital_id=? AND status='open'
+               ORDER BY created_at DESC LIMIT 200""",
+            (user["hospital_id"],),
+        ).fetchall()
         results = []
         for row in rows:
             case = decrypt_json(row["case_cipher"])
-            prior = db.execute("SELECT 1 FROM validation_reviews WHERE case_id=? AND reviewer_id=?", (row["id"], user["id"])).fetchone()
+            prior = db.execute(
+                "SELECT 1 FROM validation_reviews WHERE case_id=? AND reviewer_id=? AND hospital_id=?",
+                (row["id"], user["id"], user["hospital_id"]),
+            ).fetchone()
             if prior or row["created_by"] == user["id"]:
                 continue
             # The rule output is withheld so clinicians can make an independent initial assessment.
@@ -75,30 +84,41 @@ def list_cases(user: dict = Depends(require_roles("doctor", "admin"))):
 def review_case(case_id: str, payload: CaseReview, user: dict = Depends(require_roles("doctor"))):
     now = utc_now().isoformat()
     with connect() as db:
-        case_row = db.execute("SELECT * FROM validation_cases WHERE id=? AND status='open'", (case_id,)).fetchone()
+        case_row = db.execute(
+            "SELECT * FROM validation_cases WHERE id=? AND hospital_id=? AND status='open'",
+            (case_id, user["hospital_id"]),
+        ).fetchone()
         if not case_row:
             raise HTTPException(status_code=404, detail="Review case not found")
         if case_row["created_by"] == user["id"]:
             raise HTTPException(status_code=403, detail="Case authors cannot review their own case")
-        exists = db.execute("SELECT 1 FROM validation_reviews WHERE case_id=? AND reviewer_id=?", (case_id, user["id"])).fetchone()
+        exists = db.execute(
+            "SELECT 1 FROM validation_reviews WHERE case_id=? AND reviewer_id=? AND hospital_id=?",
+            (case_id, user["id"], user["hospital_id"]),
+        ).fetchone()
         if exists:
             raise HTTPException(status_code=409, detail="You have already reviewed this case")
         review_id = str(uuid4())
         db.execute("INSERT INTO validation_reviews(id,case_id,reviewer_id,expected_esi,agrees,comment_cipher,created_at) VALUES(?,?,?,?,?,?,?)",
                    (review_id, case_id, user["id"], payload.expected_esi, 0, encrypt_json({"rationale": payload.rationale}), now))
-        audit(db, user["id"], user["role"], "validation.case.review", "validation_case", case_id)
+        db.execute("UPDATE validation_reviews SET hospital_id=? WHERE id=?", (user["hospital_id"], review_id))
+        audit(db, user["id"], user["role"], "validation.case.review", "validation_case", case_id,
+              hospital_id=user["hospital_id"])
         return {"review_id": review_id, "status": "recorded"}
 
 
 @router.get("/report")
 def validation_report(user: dict = Depends(require_roles("admin"))):
     with connect() as db:
-        cases = db.execute("SELECT * FROM validation_cases ORDER BY created_at").fetchall()
+        cases = db.execute("SELECT * FROM validation_cases WHERE hospital_id=? ORDER BY created_at", (user["hospital_id"],)).fetchall()
         adjudicated = []
         pending = 0
         for row in cases:
             case = decrypt_json(row["case_cipher"])
-            reviews = db.execute("SELECT expected_esi FROM validation_reviews WHERE case_id=?", (row["id"],)).fetchall()
+            reviews = db.execute(
+                "SELECT expected_esi FROM validation_reviews WHERE case_id=? AND hospital_id=?",
+                (row["id"], user["hospital_id"]),
+            ).fetchall()
             ratings = [review["expected_esi"] for review in reviews]
             if len(ratings) < 2:
                 pending += 1
@@ -113,7 +133,8 @@ def validation_report(user: dict = Depends(require_roles("admin"))):
                                 "reviewer_count": len(ratings)})
         denominator = len(adjudicated)
         agreement = sum(1 for row in adjudicated if row["agrees"])
-        audit(db, user["id"], user["role"], "validation.report.read", "validation_report")
+        audit(db, user["id"], user["role"], "validation.report.read", "validation_report",
+              hospital_id=user["hospital_id"])
         return {
             "status": "development review only; not clinical validation",
             "total_cases": len(cases), "independently_adjudicated_cases": denominator,

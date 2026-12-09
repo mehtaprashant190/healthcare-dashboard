@@ -137,7 +137,7 @@ def dashboard_view():
 def api_info():
     return {
         "system": "AI Patient Queue & Resource Optimization System",
-        "workspace_version": "2.1.0",
+        "workspace_version": "2.1.1",
         "hospital": "St. Jude Metropolitan Trauma & Emergency Center",
         "status": "ONLINE",
         "docs_url": "/docs",

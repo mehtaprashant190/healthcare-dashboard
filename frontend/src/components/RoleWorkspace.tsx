@@ -1,10 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { SignedInUser } from './AuthGate';
-import { apiRequest } from '../services/clinicApi';
-import { TelemetryDashboard } from './TelemetryDashboard';
+import { apiRequest, formatErrorDetail } from '../services/clinicApi';
 import {
   Activity,
-  LayoutList,
   Users,
   Clock,
   AlertTriangle,
@@ -36,6 +34,7 @@ const commaList = (value: string) => value.split(',').map(x => x.trim()).filter(
 interface Props {
   user: SignedInUser;
   onLogout: () => void;
+  onSwitchHospital: (hospitalId: string) => Promise<void>;
 }
 
 const getUrgencyBadge = (esi: number) => {
@@ -54,7 +53,17 @@ const getUrgencyBadge = (esi: number) => {
   }
 };
 
-export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
+const VITAL_INPUT_SPECS = {
+  heart_rate: { label: 'Heart Rate', unit: 'bpm', min: 0, max: 300, step: '1' },
+  blood_pressure_sys: { label: 'Blood Pressure Sys', unit: 'mmHg', min: 0, max: 300, step: '1' },
+  blood_pressure_dia: { label: 'Blood Pressure Dia', unit: 'mmHg', min: 0, max: 200, step: '1' },
+  respiratory_rate: { label: 'Respiratory Rate', unit: 'breaths/min', min: 0, max: 100, step: '1' },
+  oxygen_saturation: { label: 'Oxygen Saturation', unit: '% SpO₂', min: 0, max: 100, step: '0.1' },
+  temperature_c: { label: 'Temperature', unit: '°C', min: 25, max: 45, step: '0.1' },
+  pain_level: { label: 'Pain Scale', unit: '0-10', min: 0, max: 10, step: '1' },
+} as const;
+
+export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospital }) => {
   const [queue, setQueue] = useState<Row[]>([]);
   const [doctors, setDoctors] = useState<Row[]>([]);
   const [doctorQueues, setDoctorQueues] = useState<Row[]>([]);
@@ -64,6 +73,8 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
   const [payments, setPayments] = useState<Row[]>([]);
   const [pendingStaff, setPendingStaff] = useState<Row[]>([]);
   const [auditEvents, setAuditEvents] = useState<Row[]>([]);
+  const [extensions, setExtensions] = useState<Row[]>([]);
+  const [hospitalOptions, setHospitalOptions] = useState<Row[]>([]);
   const [fees, setFees] = useState<Row>({ configured: false });
   const [selected, setSelected] = useState<Row | null>(null);
   const [history, setHistory] = useState<Row | null>(null);
@@ -108,6 +119,14 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
   const [assignReason, setAssignReason] = useState('Administrative reassignment');
   const [feeMinor, setFeeMinor] = useState('');
   const [feeCurrency, setFeeCurrency] = useState('');
+  const [extensionKey, setExtensionKey] = useState('');
+  const [extensionConfig, setExtensionConfig] = useState('{}');
+  const [extensionEnabled, setExtensionEnabled] = useState(false);
+  const [joinHospitalId, setJoinHospitalId] = useState('');
+  const [existingInvitationToken, setExistingInvitationToken] = useState('');
+  const [staffInviteEmail, setStaffInviteEmail] = useState('');
+  const [staffInviteRole, setStaffInviteRole] = useState('doctor');
+  const [staffInviteToken, setStaffInviteToken] = useState('');
   const [observation, setObservation] = useState<Row | null>(null);
   const [reviewCases, setReviewCases] = useState<Row[]>([]);
   const [reviewEsi, setReviewEsi] = useState<Record<string, string>>({});
@@ -117,7 +136,6 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
   const [caseSymptoms, setCaseSymptoms] = useState('');
   const [caseExpectedEsi, setCaseExpectedEsi] = useState('');
   const [caseRationale, setCaseRationale] = useState('');
-  const [workspaceView, setWorkspaceView] = useState<'worklist' | 'telemetry'>('worklist');
 
   // Search & Filters for Queue
   const [queueSearch, setQueueSearch] = useState('');
@@ -129,7 +147,15 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
     try {
       await fn();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Request failed.');
+      if (e instanceof Error) {
+        setError(e.message);
+      } else if (typeof e === 'string') {
+        setError(e);
+      } else if (e && typeof e === 'object') {
+        setError(formatErrorDetail((e as any).detail || (e as any).message || e));
+      } else {
+        setError('Request failed.');
+      }
     }
   }, []);
 
@@ -137,13 +163,14 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
     setLoading(true);
     await run(async () => {
       if (user.role === 'patient') {
-        const [docs, qs, visits, patientOrders, patientPayments, fee] = await Promise.all([
+        const [docs, qs, visits, patientOrders, patientPayments, fee, allHospitals] = await Promise.all([
           apiRequest<Row[]>('/api/clinic/doctors'),
           apiRequest<Row[]>('/api/clinic/queues'),
           apiRequest<Row[]>('/api/clinic/my/encounters'),
           apiRequest<Row[]>('/api/clinic/orders'),
           apiRequest<Row[]>('/api/clinic/my/payments'),
           apiRequest<Row>('/api/clinic/settings/visit-fee'),
+          apiRequest<Row[]>('/api/auth/hospitals'),
         ]);
         setDoctors(docs);
         setDoctorQueues(qs);
@@ -151,6 +178,7 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
         setOrders(patientOrders);
         setPayments(patientPayments);
         setFees(fee);
+        setHospitalOptions(allHospitals);
       } else if (user.role === 'lab' || user.role === 'pharmacy') {
         setOrders(await apiRequest<Row[]>('/api/clinic/orders'));
       } else {
@@ -172,17 +200,19 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
           setPayments(await apiRequest<Row[]>('/api/clinic/payments'));
         }
         if (user.role === 'admin') {
-          const [staff, fee] = await Promise.all([
+          const [staff, fee, hospitalExtensions] = await Promise.all([
             apiRequest<Row[]>('/api/auth/pending-staff'),
             apiRequest<Row>('/api/clinic/settings/visit-fee'),
+            apiRequest<Row[]>('/api/clinic/settings/extensions'),
           ]);
           setPendingStaff(staff);
           setFees(fee);
+          setExtensions(hospitalExtensions);
         }
       }
     });
     setLoading(false);
-  }, [run, user.role]);
+  }, [run, user.role, user.hospital_id]);
 
   useEffect(() => {
     refresh();
@@ -221,11 +251,14 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
 
   const getRecommendation = () =>
     run(async () => {
-      setRecommendation(await apiRequest<Row>('/api/clinic/recommend', 'POST', intakePayload));
+      setRecommendation(null);
+      const res = await apiRequest<Row>('/api/clinic/recommend', 'POST', intakePayload);
+      setRecommendation(res);
     });
 
   const submitIntake = () =>
     run(async () => {
+      setRecommendation(null);
       const result = await apiRequest<Row>('/api/clinic/intake', 'POST', intakePayload);
       setRecommendation(result);
       setNotice(
@@ -242,8 +275,15 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
     setObservation(encounter.vitals || null);
   };
 
-  const changeVital = (key: string, value: string | boolean) =>
-    setVitals(prev => ({ ...prev, [key]: typeof value === 'boolean' ? value : Number(value) }));
+  const changeVital = (key: string, value: string | boolean) => {
+    if (typeof value === 'boolean') {
+      setVitals(prev => ({ ...prev, [key]: value }));
+      return;
+    }
+    const num = value === '' ? 0 : Number(value);
+    const clamped = key === 'pain_level' ? Math.max(0, Math.min(10, num)) : num;
+    setVitals(prev => ({ ...prev, [key]: clamped }));
+  };
 
   // Computed Queue Metrics for Dashboard Cards
   const totalWaitingCount = useMemo(
@@ -316,6 +356,27 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
           </div>
 
           <div className="flex items-center gap-4">
+            {(user.memberships?.filter(membership => membership.status === 'active').length || 0) > 1 && (
+              <label className="flex items-center gap-2 text-xs font-medium text-slate-300">
+                <span>Hospital</span>
+                <select
+                  aria-label="Select hospital"
+                  className="max-w-56 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-white"
+                  value={user.hospital_id || ''}
+                  onChange={event => {
+                    void onSwitchHospital(event.target.value).catch(reason => {
+                      setError(reason instanceof Error ? reason.message : 'Unable to switch hospital.');
+                    });
+                  }}
+                >
+                  {user.memberships?.filter(membership => membership.status === 'active').map(membership => (
+                    <option key={membership.hospital_id} value={membership.hospital_id}>
+                      {membership.hospital_name} · {membership.role}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
             {user.role === 'doctor' && (
               <label className="flex items-center gap-2 text-xs font-medium text-slate-300 bg-slate-900 border border-slate-700 px-3 py-1.5 rounded-xl">
                 <span>Duty Status:</span>
@@ -389,45 +450,42 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
           </div>
         )}
 
-        {/* View Switcher for Clinical Staff */}
+        <section className={`${cardClass} flex flex-wrap items-end gap-3`}>
+          <div className="min-w-64 flex-1">
+            <h2 className="text-sm font-bold text-white">Join another hospital</h2>
+            <p className="mt-1 text-xs text-slate-400">Use an invitation token from that hospital administrator to add another staff membership.</p>
+          </div>
+          <input className={inputClass} value={existingInvitationToken}
+            onChange={event => setExistingInvitationToken(event.target.value)} placeholder="Invitation token" />
+          <button disabled={!existingInvitationToken.trim()} className={btnClass}
+            onClick={() => run(async () => {
+              const accepted = await apiRequest<{ status: string; hospital_id: string }>(
+                '/api/auth/accept-invitation/existing',
+                'POST',
+                { token: existingInvitationToken },
+              );
+              setExistingInvitationToken('');
+              await onSwitchHospital(accepted.status === 'active' ? accepted.hospital_id : user.hospital_id || '');
+              setNotice(accepted.status === 'active'
+                ? 'Hospital membership added.'
+                : 'Invitation accepted. Wait for the hospital administrator to approve your membership.');
+            })}>
+            Accept staff invitation
+          </button>
+        </section>
+
+        {/* Hospital-scoped clinical worklist */}
         {['doctor', 'nurse', 'admin', 'reception'].includes(user.role) && (
-          <div className="flex items-center gap-3 border-b border-slate-800/80 pb-4">
-            <button
-              onClick={() => setWorkspaceView('worklist')}
-              className={`flex items-center gap-2.5 rounded-xl px-5 py-2.5 text-sm font-semibold transition ${
-                workspaceView === 'worklist'
-                  ? 'bg-cyan-700 text-white shadow-lg shadow-cyan-900/30'
-                  : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
-              }`}
-            >
-              <LayoutList className="h-4 w-4" />
-              <span>Emergency Worklist & Queue</span>
-              <span className="ml-1 rounded-full bg-slate-950/60 px-2 py-0.5 text-xs font-mono font-bold text-cyan-300">
-                {queue.length}
-              </span>
-            </button>
-            <button
-              onClick={() => setWorkspaceView('telemetry')}
-              className={`flex items-center gap-2.5 rounded-xl px-5 py-2.5 text-sm font-semibold transition ${
-                workspaceView === 'telemetry'
-                  ? 'bg-cyan-700 text-white shadow-lg shadow-cyan-900/30'
-                  : 'bg-slate-900 text-slate-400 hover:text-white border border-slate-800'
-              }`}
-            >
-              <Activity className="h-4 w-4 text-cyan-400" />
-              <span>Real-Time Vitals Telemetry Matrix</span>
-              <span className="flex h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
-            </button>
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-4">
+            <h2 className="text-sm font-semibold text-slate-200">Emergency worklist · {user.hospital_name}</h2>
+            <span className="rounded-full border border-emerald-800 px-2.5 py-1 text-[11px] text-emerald-300">
+              Hospital-scoped records
+            </span>
           </div>
         )}
 
-        {/* View A: Full Telemetry Dashboard */}
-        {['doctor', 'nurse', 'admin', 'reception'].includes(user.role) && workspaceView === 'telemetry' && (
-          <TelemetryDashboard />
-        )}
-
-        {/* View B: Worklist with Full-Screen Responsive Grid */}
-        {['doctor', 'nurse', 'admin', 'reception'].includes(user.role) && workspaceView === 'worklist' && (
+        {/* Worklist with Full-Screen Responsive Grid */}
+        {['doctor', 'nurse', 'admin', 'reception'].includes(user.role) && (
           <div className="space-y-6">
             
             {/* Top Operational KPI Cards */}
@@ -1303,8 +1361,38 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
                   <section className={cardClass}>
                     <h2 className="text-base font-bold text-white flex items-center gap-2 mb-3">
                       <UserCheck className="h-4 w-4 text-cyan-400" />
-                      Pending Staff Account Approvals
+                      Hospital staff management
                     </h2>
+                    <div className="mb-4 grid gap-2 border-b border-slate-800 pb-4 sm:grid-cols-[1fr_auto_auto]">
+                      <input className={inputClass} type="email" value={staffInviteEmail}
+                        onChange={event => setStaffInviteEmail(event.target.value)} placeholder="staff@hospital.example" />
+                      <select className={inputClass} value={staffInviteRole}
+                        onChange={event => setStaffInviteRole(event.target.value)}>
+                        <option value="doctor">Doctor</option>
+                        <option value="nurse">Nurse</option>
+                        <option value="reception">Reception</option>
+                        <option value="lab">Laboratory</option>
+                        <option value="pharmacy">Pharmacy</option>
+                      </select>
+                      <button className={btnClass} disabled={!staffInviteEmail.trim()}
+                        onClick={() => run(async () => {
+                          const invite = await apiRequest<{ token: string }>(
+                            `/api/auth/platform/hospitals/${user.hospital_id}/invitations`,
+                            'POST',
+                            { email: staffInviteEmail, role: staffInviteRole },
+                          );
+                          setStaffInviteEmail('');
+                          setStaffInviteToken(invite.token);
+                          setNotice('Staff invitation created. Share the token securely.');
+                        })}>
+                        Invite staff
+                      </button>
+                      {staffInviteToken && (
+                        <code className="break-all rounded-lg border border-amber-800 bg-amber-950/30 p-2 text-xs text-amber-100 sm:col-span-3">
+                          Invitation token: {staffInviteToken}
+                        </code>
+                      )}
+                    </div>
                     <div className="space-y-2.5">
                       {pendingStaff.map(s => (
                         <div
@@ -1354,6 +1442,49 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
                   </section>
                 )}
 
+                {user.role === 'admin' && (
+                  <section className={cardClass}>
+                    <h2 className="text-base font-bold text-white mb-2">Hospital extensions</h2>
+                    <p className="text-xs text-slate-400 mb-3">
+                      Store encrypted, hospital-specific configuration for future vetted integrations. This does not execute uploaded plugin code.
+                    </p>
+                    <div className="space-y-2">
+                      <input className={inputClass} value={extensionKey}
+                        onChange={event => setExtensionKey(event.target.value)}
+                        placeholder="Extension key, e.g. local-lab" />
+                      <textarea className={`${inputClass} min-h-24 font-mono`} value={extensionConfig}
+                        onChange={event => setExtensionConfig(event.target.value)}
+                        aria-label="Extension JSON configuration" />
+                      <label className="flex items-center gap-2 text-xs text-slate-300">
+                        <input type="checkbox" checked={extensionEnabled}
+                          onChange={event => setExtensionEnabled(event.target.checked)} />
+                        Enable extension configuration
+                      </label>
+                      <button className={btnClass} disabled={!extensionKey.trim()}
+                        onClick={() => run(async () => {
+                          const config = JSON.parse(extensionConfig);
+                          if (!config || Array.isArray(config) || typeof config !== 'object') {
+                            throw new Error('Extension configuration must be a JSON object.');
+                          }
+                          await apiRequest(`/api/clinic/settings/extensions/${encodeURIComponent(extensionKey)}`, 'PUT', {
+                            enabled: extensionEnabled,
+                            config,
+                          });
+                          setNotice('Hospital extension configuration saved.');
+                          setExtensions(await apiRequest<Row[]>('/api/clinic/settings/extensions'));
+                        })}>
+                        Save extension settings
+                      </button>
+                      {extensions.map(extension => (
+                        <div key={extension.key} className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-xs">
+                          <span className="font-semibold text-cyan-300">{extension.key}</span>
+                          <span className="ml-2 text-slate-400">{extension.enabled ? 'enabled' : 'disabled'}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
               </div>
             </div>
 
@@ -1363,6 +1494,28 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
         {/* Patient Portal View */}
         {user.role === 'patient' && (
           <div className="space-y-6">
+            <section className={`${cardClass} flex flex-wrap items-end gap-3`}>
+              <div className="min-w-64 flex-1">
+                <h2 className="text-sm font-bold text-white">Link another hospital</h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Your patient identity can be used at more than one hospital. Clinical records remain separate by hospital.
+                </p>
+              </div>
+              <select className={inputClass} value={joinHospitalId} onChange={event => setJoinHospitalId(event.target.value)}>
+                <option value="">Select a hospital</option>
+                {hospitalOptions
+                  .filter(hospital => !user.memberships?.some(membership => membership.hospital_id === hospital.id))
+                  .map(hospital => <option key={hospital.id} value={hospital.id}>{hospital.name}</option>)}
+              </select>
+              <button disabled={!joinHospitalId} className={btnClass}
+                onClick={() => run(async () => {
+                  await apiRequest('/api/auth/join-hospital', 'POST', { hospital_id: joinHospitalId });
+                  await onSwitchHospital(joinHospitalId);
+                  setNotice('Hospital linked. Records from other hospitals are not shared.');
+                })}>
+                Link hospital
+              </button>
+            </section>
             <section className={cardClass}>
               <h2 className="mb-4 text-xl font-bold text-white">Describe Your Emergency Symptoms</h2>
               <div className="grid gap-4 md:grid-cols-2">
@@ -1420,33 +1573,40 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
                 </p>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                   {(
-                    [
-                      'heart_rate',
-                      'blood_pressure_sys',
-                      'blood_pressure_dia',
-                      'respiratory_rate',
-                      'oxygen_saturation',
-                      'temperature_c',
-                      'pain_level',
-                    ] as const
-                  ).map(key => (
-                    <div key={key}>
-                      <label className="text-xs font-medium capitalize text-slate-400 block mb-1">
-                        {key.replaceAll('_', ' ')}
-                      </label>
-                      <input
-                        className={inputClass}
-                        type="number"
-                        step={key === 'temperature_c' || key === 'oxygen_saturation' ? '0.1' : '1'}
-                        value={vitals[key]}
-                        onChange={e => changeVital(key, e.target.value)}
-                      />
-                    </div>
-                  ))}
+                    Object.keys(VITAL_INPUT_SPECS) as (keyof typeof VITAL_INPUT_SPECS)[]
+                  ).map(key => {
+                    const spec = VITAL_INPUT_SPECS[key];
+                    return (
+                      <div key={key}>
+                        <div className="flex justify-between items-center mb-1">
+                          <label className="text-xs font-medium text-slate-300">
+                            {spec.label}
+                          </label>
+                          <span className="text-[10px] text-slate-500 font-mono">
+                            {spec.unit}
+                          </span>
+                        </div>
+                        <input
+                          className={inputClass}
+                          type="number"
+                          min={spec.min}
+                          max={spec.max}
+                          step={spec.step}
+                          value={vitals[key]}
+                          onChange={e => changeVital(key, e.target.value)}
+                        />
+                      </div>
+                    );
+                  })}
                   <div>
-                    <label className="text-xs font-medium text-slate-400 block mb-1">
-                      Consciousness
-                    </label>
+                    <div className="flex justify-between items-center mb-1">
+                      <label className="text-xs font-medium text-slate-300">
+                        Consciousness
+                      </label>
+                      <span className="text-[10px] text-slate-500 font-mono">
+                        AVPU
+                      </span>
+                    </div>
                     <select
                       className={inputClass}
                       value={vitals.consciousness_level}
@@ -1454,12 +1614,24 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
                         setVitals(prev => ({ ...prev, consciousness_level: e.target.value }))
                       }
                     >
-                      <option>Alert</option>
-                      <option>Voice</option>
-                      <option>Pain</option>
-                      <option>Unresponsive</option>
+                      <option value="Alert">Alert (Fully conscious)</option>
+                      <option value="Voice">Voice (Responds to verbal stimulus)</option>
+                      <option value="Pain">Pain (Responds only to pain)</option>
+                      <option value="Unresponsive">Unresponsive (Comatose)</option>
                     </select>
                   </div>
+                </div>
+
+                <div className="mt-3">
+                  <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={vitals.supplemental_oxygen}
+                      onChange={e => changeVital('supplemental_oxygen', e.target.checked)}
+                      className="rounded bg-slate-950 border-slate-700 text-blue-600 focus:ring-0"
+                    />
+                    Receiving Supplemental Oxygen (contributes to NEWS2 score)
+                  </label>
                 </div>
               </div>
 
@@ -1481,18 +1653,42 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout }) => {
               <section className={cardClass}>
                 <h2 className="font-bold text-lg text-white mb-2">Rule-Based Triage Assessment</h2>
                 <div className="flex flex-wrap items-center gap-3">
-                  <span className="rounded-xl bg-cyan-950 border border-cyan-800 px-3 py-1 font-bold text-cyan-300">
+                  <span
+                    className={`rounded-xl border px-3 py-1 font-bold ${
+                      getUrgencyBadge(recommendation.triage.esi_level).bg
+                    }`}
+                  >
                     ESI {recommendation.triage.esi_level} · {recommendation.triage.urgency_category}
                   </span>
                   <span className="text-sm text-slate-300">
                     Priority Score: <strong>{recommendation.triage.priority_score} / 100</strong>
                   </span>
+                  {recommendation.triage.news2_applicable && (
+                    <span className="text-sm text-slate-300">
+                      NEWS2 Score: <strong>{recommendation.triage.news2_score}</strong>
+                    </span>
+                  )}
                   <span className="text-sm text-slate-400">
                     Recommended Specialty: {recommendation.triage.recommended_specialty}
                   </span>
                 </div>
+
+                {recommendation.triage.ai_reasoning?.length > 0 && (
+                  <div className="mt-3 rounded-xl bg-slate-950/70 p-3.5 border border-slate-800">
+                    <p className="text-xs font-semibold text-slate-300 mb-1.5">
+                      Clinical Decision Rationale:
+                    </p>
+                    <ul className="list-disc list-inside space-y-1 text-xs text-slate-400">
+                      {recommendation.triage.ai_reasoning.map((item: string, idx: number) => (
+                        <li key={idx}>{item}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
                 <p className="mt-3 text-xs text-amber-300">
-                  {recommendation.triage.decision_support_disclaimer}
+                  {recommendation.triage.decision_support_disclaimer ||
+                    'Demonstration decision-support only. Not an autonomous diagnostic device or clinically validated ESI algorithm. Clinician review required.'}
                 </p>
               </section>
             )}
