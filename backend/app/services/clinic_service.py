@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 from datetime import datetime, timezone
 from sqlite3 import Connection, Row
@@ -132,8 +133,83 @@ def audit_read(db: Connection, user: dict, resource_type: str, resource_id: str)
 
 def serialize_order(row: Row) -> dict[str, Any]:
     from app.services.secure_store import decrypt_json
+    result = decrypt_json(row["result_cipher"]) if row["result_cipher"] else None
+    if result and result.get("attachment"):
+        result = {
+            **result,
+            "attachment": {
+                key: value for key, value in result["attachment"].items()
+                if key != "content_base64"
+            },
+        }
     return {"id": row["id"], "patient_id": row["patient_id"], "patient_number": row["patient_number"] if "patient_number" in row.keys() else None, "encounter_id": row["encounter_id"],
             "ordered_by": row["ordered_by"], "kind": row["kind"], "details": decrypt_json(row["order_cipher"]),
             "status": row["status"], "created_at": row["created_at"],
-            "result": decrypt_json(row["result_cipher"]) if row["result_cipher"] else None}
+            "result": result}
+
+
+def serialize_work_order(row: Row) -> dict[str, Any]:
+    from app.services.secure_store import decrypt_json
+    details = decrypt_json(row["order_cipher"])
+    details.pop("bundle_id", None)
+    return {
+        "id": row["id"],
+        "patient_number": row["patient_number"],
+        "kind": row["kind"],
+        "details": details,
+        "status": row["status"],
+        "created_at": row["created_at"],
+    }
+
+
+def staff_roster(db: Connection, hospital_id: str) -> list[dict[str, Any]]:
+    now = utc_now()
+    members = db.execute(
+        """SELECT m.user_id,m.role,m.status AS membership_status,u.status AS account_status,
+                  u.profile_cipher,p.status AS presence_status
+           FROM user_hospital_memberships m
+           JOIN users u ON u.id=m.user_id
+           LEFT JOIN hospital_provider_presence p
+             ON p.user_id=m.user_id AND p.hospital_id=m.hospital_id
+           WHERE m.hospital_id=? AND m.role!='patient'
+           ORDER BY m.role,u.created_at""",
+        (hospital_id,),
+    ).fetchall()
+    roster = []
+    for member in members:
+        profile = decrypt_json(member["profile_cipher"])
+        shifts = db.execute(
+            """SELECT started_at,ended_at,break_started_at,break_seconds
+               FROM hospital_staff_shifts WHERE user_id=? AND hospital_id=?""",
+            (member["user_id"], hospital_id),
+        ).fetchall()
+        worked_seconds = 0.0
+        active_shift = None
+        for shift in shifts:
+            started_at = datetime.fromisoformat(shift["started_at"])
+            ended_at = datetime.fromisoformat(shift["ended_at"]) if shift["ended_at"] else now
+            seconds = (ended_at - started_at).total_seconds() - shift["break_seconds"]
+            if shift["break_started_at"]:
+                break_started_at = datetime.fromisoformat(shift["break_started_at"])
+                seconds -= (ended_at - break_started_at).total_seconds()
+            worked_seconds += max(0.0, seconds)
+            if shift["ended_at"] is None:
+                active_shift = shift
+        duty_status = member["presence_status"] or (
+            "available" if member["role"] == "doctor" else "off_duty"
+        )
+        roster.append({
+            "id": member["user_id"],
+            "full_name": profile.get("full_name", "Staff member"),
+            "specialty": profile.get("specialty", ""),
+            "role": member["role"],
+            "membership_status": member["membership_status"],
+            "account_status": member["account_status"],
+            "duty_status": duty_status,
+            "on_duty": duty_status != "off_duty",
+            "active_shift": active_shift is not None,
+            "shift_started_at": active_shift["started_at"] if active_shift else None,
+            "hours_worked": round(worked_seconds / 3600, 2),
+        })
+    return roster
 

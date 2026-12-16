@@ -15,6 +15,7 @@ from app.services.secure_store import (
     decrypt_text, email_lookup, encrypt_json, encrypt_text, password_hash, safe_user,
     session_user, utc_now, verify_password,
 )
+from app.services.clinic_service import staff_roster
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 SESSION_COOKIE = "clinic_session"
@@ -74,6 +75,29 @@ class FirstAdminRequest(BaseModel):
         return normalized
 
 
+class HospitalAdminApplication(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=12, max_length=256)
+    full_name: str = Field(min_length=2, max_length=100)
+    hospital_name: str = Field(min_length=2, max_length=120)
+    hospital_slug: str | None = Field(
+        default=None, min_length=2, max_length=80, pattern="^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    )
+    consent: bool = False
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        normalized = value.strip()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", normalized):
+            raise ValueError("Enter a valid email address")
+        return normalized
+
+
+class HospitalAdminDecision(BaseModel):
+    decision: str = Field(pattern="^(approve|reject)$")
+
+
 class ConsentRequest(BaseModel):
     granted: bool
 
@@ -85,6 +109,10 @@ class HospitalCreateRequest(BaseModel):
 
 class HospitalStatusRequest(BaseModel):
     status: str = Field(pattern="^(active|suspended)$")
+
+
+class HospitalDeleteRequest(BaseModel):
+    confirmation_slug: str = Field(min_length=2, max_length=80)
 
 
 class InvitationRequest(BaseModel):
@@ -273,6 +301,60 @@ def bootstrap_first_admin(payload: FirstAdminRequest, request: Request, response
     return {"user": user, "message": "Platform owner created. Create a hospital and invite its first administrator."}
 
 
+@router.post("/hospital-admin-requests", status_code=202)
+def request_hospital_admin_access(payload: HospitalAdminApplication):
+    if not payload.consent:
+        raise HTTPException(status_code=422, detail="Accept the prototype data-use notice to submit an application")
+    email = payload.email.strip().casefold()
+    email_key = email_lookup(email)
+    full_name = payload.full_name.strip()
+    hospital_name = payload.hospital_name.strip()
+    hospital_slug = payload.hospital_slug
+    if len(full_name) < 2 or len(hospital_name) < 2:
+        raise HTTPException(status_code=422, detail="Enter a valid applicant and hospital name")
+    if not hospital_slug:
+        hospital_slug = re.sub(r"[^a-z0-9]+", "-", hospital_name.casefold()).strip("-")
+    if len(hospital_slug) < 2:
+        raise HTTPException(status_code=422, detail="Hospital name must produce a valid URL slug")
+    now = utc_now().isoformat()
+    request_id = str(uuid4())
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM users WHERE email_key=?", (email_key,)).fetchone():
+            raise HTTPException(status_code=409, detail="An account with that email already exists")
+        if db.execute(
+            "SELECT 1 FROM hospital_admin_requests WHERE email_key=? AND status='pending'",
+            (email_key,),
+        ).fetchone():
+            raise HTTPException(status_code=409, detail="An application for this email is already awaiting review")
+        db.execute(
+            """INSERT INTO hospital_admin_requests
+               (id,email_key,email_cipher,password_hash,request_cipher,status,created_at)
+               VALUES(?,?,?,?,?,'pending',?)""",
+            (
+                request_id,
+                email_key,
+                encrypt_text(email),
+                password_hash(payload.password),
+                encrypt_json({
+                    "full_name": full_name,
+                    "hospital_name": hospital_name,
+                    "hospital_slug": hospital_slug,
+                    "consent_policy_version": "prototype-v1",
+                }),
+                now,
+            ),
+        )
+        audit(
+            db, None, "applicant", "hospital_admin.application.submit",
+            "hospital_admin_request", request_id,
+        )
+    return {
+        "status": "pending",
+        "message": "Application submitted for platform-owner review. You can sign in if it is approved.",
+    }
+
+
 @router.post("/signup", status_code=201)
 def signup(payload: SignupRequest, request: Request):
     role = payload.role
@@ -353,7 +435,7 @@ def _user_payload(db, row, requested_hospital_id: str | None = None) -> dict:
     elif len(active) > 1:
         raise HTTPException(status_code=422, detail="Select a hospital to sign in")
     else:
-        selected = None
+        raise HTTPException(status_code=403, detail="Your account has no active hospital membership")
     if selected:
         user["role"] = "admin" if selected["role"] == "hospital_admin" else selected["role"]
         user["hospital_id"] = selected["hospital_id"]
@@ -387,6 +469,133 @@ def list_hospitals(user: dict = Depends(require_roles("platform_owner"))):
                GROUP BY h.id ORDER BY h.created_at DESC"""
         ).fetchall()
         return [dict(row) for row in rows]
+
+
+@router.get("/platform/hospitals/{hospital_id}/staff")
+def platform_hospital_staff(hospital_id: str, user: dict = Depends(require_roles("platform_owner"))):
+    with connect() as db:
+        if not db.execute("SELECT 1 FROM hospitals WHERE id=?", (hospital_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Hospital not found")
+        return staff_roster(db, hospital_id)
+
+
+@router.get("/platform/hospital-admin-requests")
+def list_hospital_admin_requests(user: dict = Depends(require_roles("platform_owner"))):
+    with connect() as db:
+        rows = db.execute(
+            """SELECT id,email_cipher,request_cipher,created_at
+               FROM hospital_admin_requests WHERE status='pending' ORDER BY created_at"""
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "email": decrypt_text(row["email_cipher"]),
+                **decrypt_json(row["request_cipher"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+
+@router.post("/platform/hospital-admin-requests/{request_id}/decision")
+def decide_hospital_admin_request(
+    request_id: str,
+    payload: HospitalAdminDecision,
+    user: dict = Depends(require_roles("platform_owner")),
+):
+    now = utc_now().isoformat()
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        application = db.execute(
+            "SELECT * FROM hospital_admin_requests WHERE id=?",
+            (request_id,),
+        ).fetchone()
+        if not application:
+            raise HTTPException(status_code=404, detail="Application not found")
+        if application["status"] != "pending":
+            raise HTTPException(status_code=409, detail="This application has already been reviewed")
+
+        if payload.decision == "reject":
+            db.execute(
+                """UPDATE hospital_admin_requests
+                   SET status='rejected',email_cipher=?,password_hash=NULL,request_cipher=?,
+                   reviewed_by=?,reviewed_at=?
+                   WHERE id=? AND status='pending'""",
+                (encrypt_text(""), encrypt_json({}), user["id"], now, request_id),
+            )
+            audit(
+                db, user["id"], user["role"], "hospital_admin.application.reject",
+                "hospital_admin_request", request_id,
+            )
+            return {"id": request_id, "status": "rejected"}
+
+        email = decrypt_text(application["email_cipher"])
+        if db.execute("SELECT 1 FROM users WHERE email_key=?", (application["email_key"],)).fetchone():
+            raise HTTPException(status_code=409, detail="An account with this email already exists")
+        details = decrypt_json(application["request_cipher"])
+        hospital_name = details["hospital_name"]
+        hospital_slug = details["hospital_slug"]
+        if db.execute("SELECT 1 FROM hospitals WHERE slug=?", (hospital_slug,)).fetchone():
+            raise HTTPException(
+                status_code=409,
+                detail="This hospital URL is already in use. Reject the application and ask the applicant to resubmit with a different URL.",
+            )
+
+        hospital_id = str(uuid4())
+        account_id = str(uuid4())
+        db.execute(
+            "INSERT INTO hospitals(id,name,slug,status,created_at) VALUES(?,?,?,?,?)",
+            (hospital_id, hospital_name, hospital_slug, "active", now),
+        )
+        db.execute(
+            """INSERT INTO users
+               (id,email_key,email_cipher,password_hash,role,status,profile_cipher,created_at,approved_by)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
+            (
+                account_id,
+                application["email_key"],
+                application["email_cipher"],
+                application["password_hash"],
+                "hospital_admin",
+                "active",
+                encrypt_json({
+                    "full_name": details["full_name"],
+                    "specialty": "",
+                    "role_requested": "hospital_admin",
+                    "consent_policy_version": "prototype-v1",
+                }),
+                now,
+                user["id"],
+            ),
+        )
+        db.execute(
+            """INSERT INTO user_hospital_memberships
+               (user_id,hospital_id,role,status,approved_by,created_at)
+               VALUES(?,?,'hospital_admin','active',?,?)""",
+            (account_id, hospital_id, user["id"], now),
+        )
+        db.execute(
+            """INSERT INTO privacy_consents(user_id,purpose,policy_version,granted,created_at)
+               VALUES(?,'staff_workspace','prototype-v1',1,?)""",
+            (account_id, now),
+        )
+        db.execute(
+            """UPDATE hospital_admin_requests SET status='approved',email_cipher=?,
+               password_hash=NULL,request_cipher=?,reviewed_by=?,reviewed_at=?,hospital_id=?
+               WHERE id=? AND status='pending'""",
+            (encrypt_text(""), encrypt_json({}), user["id"], now, hospital_id, request_id),
+        )
+        audit(db, user["id"], user["role"], "hospital.create", "hospital", hospital_id)
+        audit(
+            db, user["id"], user["role"], "hospital_admin.application.approve",
+            "hospital_admin_request", request_id, hospital_id=hospital_id,
+        )
+        return {
+            "id": request_id,
+            "status": "approved",
+            "hospital_id": hospital_id,
+            "account_id": account_id,
+        }
 
 
 @router.get("/platform/audit-events")
@@ -448,6 +657,38 @@ def update_hospital_status(
         audit(db, user["id"], "platform_owner", f"hospital.{payload.status}", "hospital",
               hospital_id, hospital_id=hospital_id)
     return {"id": hospital_id, "status": payload.status}
+
+
+@router.delete("/platform/hospitals/{hospital_id}")
+def delete_hospital(
+    hospital_id: str,
+    payload: HospitalDeleteRequest,
+    user: dict = Depends(require_roles("platform_owner")),
+):
+    with connect() as db:
+        hospital = db.execute(
+            "SELECT id,slug FROM hospitals WHERE id=?", (hospital_id,)
+        ).fetchone()
+        if not hospital:
+            raise HTTPException(status_code=404, detail="Hospital not found")
+        if payload.confirmation_slug != hospital["slug"]:
+            raise HTTPException(status_code=422, detail="Confirmation must exactly match the hospital URL slug")
+
+        db.execute("BEGIN IMMEDIATE")
+        for table in (
+            "alerts", "vital_observations", "clinical_records", "orders",
+            "payments", "encounters", "validation_reviews", "validation_cases",
+        ):
+            db.execute(f"DELETE FROM {table} WHERE hospital_id=?", (hospital_id,))
+        db.execute("DELETE FROM patient_hospital_links WHERE hospital_id=?", (hospital_id,))
+        db.execute("UPDATE hospital_admin_requests SET hospital_id=NULL WHERE hospital_id=?", (hospital_id,))
+        db.execute("UPDATE audit_events SET hospital_id=NULL WHERE hospital_id=?", (hospital_id,))
+        db.execute("DELETE FROM hospitals WHERE id=?", (hospital_id,))
+        audit(
+            db, user["id"], "platform_owner", "hospital.delete", "hospital",
+            hospital_id, hospital_id=None,
+        )
+    return {"id": hospital_id, "status": "deleted"}
 
 
 @router.post("/platform/hospitals/{hospital_id}/invitations", status_code=201)
@@ -687,9 +928,9 @@ def login(payload: LoginRequest, response: Response):
                 audit(db, row["id"], row["role"], "auth.login", "user", row["id"], "denied")
                 failure_status, failure_message = 403, "This account is awaiting staff approval or is disabled"
             else:
+                user = _user_payload(db, row, payload.hospital_id)
                 token = create_session(db, row["id"])
                 audit(db, row["id"], row["role"], "auth.login", "user", row["id"])
-                user = _user_payload(db, row, payload.hospital_id)
     if failure_status:
         raise HTTPException(status_code=failure_status, detail=failure_message)
     response.set_cookie(SESSION_COOKIE, token, max_age=8 * 60 * 60, httponly=True,

@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field, field_validator
 
 from app.models.patient import PatientRegistrationRequest, RiskFactors, VitalSigns
 from app.routers.auth import get_current_user, require_roles
 from app.services.clinic_service import (
     assigned_to_encounter, audit_read, available_doctors, create_patient_profile, encounter_wait_estimate,
-    get_patient, patient_for_user, serialize_encounter, serialize_order, wait_estimates,
+    get_patient, patient_for_user, serialize_encounter, serialize_order, serialize_work_order, wait_estimates,
+    staff_roster,
 )
 from app.services.secure_store import (
     audit, connect, decrypt_json, encrypt_json, encrypt_text, utc_now,
@@ -51,9 +55,45 @@ class OrderRequest(BaseModel):
     encounter_id: str
 
 
+class OrderBatchRequest(BaseModel):
+    kind: str = Field(pattern="^(test|medication)$")
+    items: list[dict] = Field(min_length=1, max_length=20)
+    instructions: str = Field(default="", max_length=1000)
+
+
+class OrderAttachment(BaseModel):
+    filename: str = Field(min_length=1, max_length=180)
+    content_type: str = Field(pattern="^(application/pdf|image/png|image/jpeg|text/plain|text/csv)$")
+    content_base64: str = Field(min_length=4, max_length=7_000_000)
+
+    @field_validator("filename")
+    @classmethod
+    def validate_filename(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or normalized in {".", ".."} or any(char in normalized for char in ("/", "\\", "\r", "\n")):
+            raise ValueError("Attachment filename must be a plain filename")
+        return normalized
+
+    @field_validator("content_base64")
+    @classmethod
+    def validate_content(cls, value: str) -> str:
+        try:
+            content = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("Attachment must contain valid base64 data") from exc
+        if not content or len(content) > 5 * 1024 * 1024:
+            raise ValueError("Attachment must be between 1 byte and 5 MB")
+        return value
+
+
 class CompleteOrderRequest(BaseModel):
     status: str = Field(pattern="^(completed|dispensed|cancelled)$")
     result: dict | None = None
+    attachment: OrderAttachment | None = None
+
+
+class StaffShiftActionRequest(BaseModel):
+    action: str = Field(pattern="^(start|break|resume|end)$")
 
 
 class PriorityRequest(BaseModel):
@@ -287,7 +327,17 @@ def staff_queue(user: dict = Depends(require_roles("doctor", "nurse", "reception
                 "SELECT profile_cipher FROM patients WHERE id=?",
                 (row["patient_id"],),
             ).fetchone()
-            item["patient"] = decrypt_json(profile["profile_cipher"]) if profile and user["role"] in {"doctor", "nurse"} else {"patient_number": item["patient_number"]}
+            if profile and user["role"] in {"doctor", "nurse"}:
+                item["patient"] = decrypt_json(profile["profile_cipher"])
+            elif profile and user["role"] == "reception":
+                patient_profile = decrypt_json(profile["profile_cipher"])
+                item["patient"] = {
+                    key: patient_profile.get(key)
+                    for key in ("full_name", "age", "age_months", "gender")
+                    if patient_profile.get(key) is not None
+                }
+            else:
+                item["patient"] = {"patient_number": item["patient_number"]}
             item["patients_ahead"], item["estimated_wait_min"] = encounter_wait_estimate(db, row)
             result.append(item)
         _audit_clinic(db, user, "queue.read", "queue")
@@ -491,6 +541,12 @@ def patient_history(patient_id: str, user: dict = Depends(get_current_user)):
         }
 
 
+@router.get("/admin/staff")
+def hospital_staff_roster(user: dict = Depends(require_roles("admin"))):
+    with connect() as db:
+        return staff_roster(db, user["hospital_id"])
+
+
 @router.post("/patients/{patient_id}/records", status_code=201)
 def add_clinical_record(patient_id: str, payload: ClinicalRecordRequest, user: dict = Depends(require_roles("doctor"))):
     now = utc_now().isoformat()
@@ -529,8 +585,16 @@ def add_order(encounter_id: str, payload: OrderRequest, user: dict = Depends(req
             raise HTTPException(status_code=404, detail="Encounter not found")
         if not assigned_to_encounter(db, user, encounter):
             raise HTTPException(status_code=403, detail="Claim or be assigned this encounter before ordering")
-        if payload.kind == "medication" and not payload.details.get("medicine"):
-            raise HTTPException(status_code=422, detail="A medicine name is required")
+        if payload.kind == "medication":
+            required_fields = ("medicine", "dose", "route", "frequency", "duration")
+            if any(
+                not isinstance(payload.details.get(field), str) or not payload.details[field].strip()
+                for field in required_fields
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Medication prescriptions require a medicine, dose, route, frequency, and duration",
+                )
         if payload.kind == "test" and not payload.details.get("test"):
             raise HTTPException(status_code=422, detail="A test name is required")
         order_id = str(uuid4())
@@ -542,19 +606,79 @@ def add_order(encounter_id: str, payload: OrderRequest, user: dict = Depends(req
         return {"id": order_id, "kind": payload.kind, "status": "requested", "created_at": now}
 
 
+@router.post("/encounters/{encounter_id}/orders/batch", status_code=201)
+def add_order_batch(
+    encounter_id: str,
+    payload: OrderBatchRequest,
+    user: dict = Depends(require_roles("doctor")),
+):
+    if payload.kind == "medication":
+        required_fields = ("medicine", "dose", "route", "frequency", "duration")
+        if any(
+            not isinstance(item.get(field), str) or not item[field].strip()
+            for item in payload.items
+            for field in required_fields
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="Every medication requires a medicine, dose, route, frequency, and duration",
+            )
+    elif any(not isinstance(item.get("test"), str) or not item["test"].strip() for item in payload.items):
+        raise HTTPException(status_code=422, detail="Every test order requires a test name")
+
+    now = utc_now().isoformat()
+    bundle_id = str(uuid4())
+    with connect() as db:
+        encounter = db.execute(
+            "SELECT * FROM encounters WHERE id=? AND hospital_id=?",
+            (encounter_id, user["hospital_id"]),
+        ).fetchone()
+        if not encounter:
+            raise HTTPException(status_code=404, detail="Encounter not found")
+        if not assigned_to_encounter(db, user, encounter):
+            raise HTTPException(status_code=403, detail="Claim or be assigned this encounter before ordering")
+
+        created_orders = []
+        for item in payload.items:
+            details = {
+                **item,
+                "instructions": item.get("instructions") or payload.instructions,
+                "bundle_id": bundle_id,
+            }
+            order_id = str(uuid4())
+            db.execute(
+                """INSERT INTO orders(id,patient_id,encounter_id,ordered_by,kind,order_cipher,status,created_at)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (order_id, encounter["patient_id"], encounter_id, user["id"], payload.kind,
+                 encrypt_json(details), "requested", now),
+            )
+            db.execute("UPDATE orders SET hospital_id=? WHERE id=?", (user["hospital_id"], order_id))
+            _audit_clinic(db, user, f"order.{payload.kind}.create", "order", order_id)
+            created_orders.append({"id": order_id, "kind": payload.kind, "status": "requested"})
+        return {"bundle_id": bundle_id, "orders": created_orders, "created_at": now}
+
+
 @router.get("/orders")
-def work_orders(user: dict = Depends(get_current_user), kind: str | None = Query(default=None, pattern="^(test|medication|advice)$")):
+def work_orders(
+    user: dict = Depends(get_current_user),
+    kind: str | None = Query(default=None, pattern="^(test|medication|advice)$"),
+    patient_id: str | None = Query(default=None, min_length=1, max_length=100),
+):
     role_kind = {"lab": "test", "pharmacy": "medication"}.get(user["role"])
     if role_kind and kind and kind != role_kind:
         raise HTTPException(status_code=403, detail="This worklist is not available to your role")
     if user["role"] not in {"doctor", "nurse", "lab", "pharmacy", "admin", "patient"}:
         raise HTTPException(status_code=403, detail="Orders are not available to this role")
+    if patient_id and user["role"] not in {"lab", "pharmacy"}:
+        raise HTTPException(status_code=403, detail="Patient-ID order lookup is available to laboratory and pharmacy staff")
     selected_kind = role_kind or kind
     with connect() as db:
         if user["role"] == "patient":
             patient = patient_for_user(db, user["id"], user["hospital_id"])
             rows = db.execute(
-                """SELECT o.*,p.patient_number FROM orders o JOIN patients p ON p.id=o.patient_id
+                """SELECT o.*,p.patient_number,u.profile_cipher AS prescriber_profile_cipher
+                   FROM orders o JOIN patients p ON p.id=o.patient_id
+                   JOIN users u ON u.id=o.ordered_by
                    WHERE o.patient_id=? AND o.hospital_id=? ORDER BY o.created_at DESC""",
                 (patient["id"], user["hospital_id"]),
             ).fetchall() if patient else []
@@ -567,13 +691,29 @@ def work_orders(user: dict = Depends(get_current_user), kind: str | None = Query
             if selected_kind:
                 rows = [row for row in rows if row["kind"] == selected_kind]
         elif role_kind:
-            rows = db.execute("SELECT o.*,p.patient_number FROM orders o JOIN patients p ON p.id=o.patient_id WHERE o.hospital_id=? AND o.kind=? AND o.status='requested' ORDER BY o.created_at", (user["hospital_id"], role_kind)).fetchall()
+            sql = """SELECT o.*,p.patient_number FROM orders o
+                     JOIN patients p ON p.id=o.patient_id
+                     WHERE o.hospital_id=? AND o.kind=? AND o.status='requested'"""
+            values: tuple = (user["hospital_id"], role_kind)
+            if patient_id:
+                sql += " AND (p.id=? OR p.patient_number=?)"
+                values += (patient_id, patient_id)
+            rows = db.execute(sql + " ORDER BY o.created_at", values).fetchall()
         elif selected_kind:
             rows = db.execute("SELECT o.*,p.patient_number FROM orders o JOIN patients p ON p.id=o.patient_id WHERE o.hospital_id=? AND o.kind=? ORDER BY o.created_at", (user["hospital_id"], selected_kind)).fetchall()
         else:
             rows = db.execute("SELECT o.*,p.patient_number FROM orders o JOIN patients p ON p.id=o.patient_id WHERE o.hospital_id=? ORDER BY o.created_at DESC LIMIT 300", (user["hospital_id"],)).fetchall()
         for row in rows:
             _audit_clinic(db, user, "orders.read", "order", row["id"])
+        if user["role"] in {"lab", "pharmacy"}:
+            return [serialize_work_order(row) for row in rows]
+        if user["role"] == "patient":
+            orders = []
+            for row in rows:
+                item = serialize_order(row)
+                item["prescriber_name"] = decrypt_json(row["prescriber_profile_cipher"]).get("full_name", "Doctor")
+                orders.append(item)
+            return orders
         return [serialize_order(row) for row in rows]
 
 
@@ -591,10 +731,63 @@ def complete_order(order_id: str, payload: CompleteOrderRequest, user: dict = De
             raise HTTPException(status_code=422, detail="Use completed for test orders")
         if row["status"] != "requested":
             raise HTTPException(status_code=409, detail="Only requested orders can be completed")
-        db.execute("UPDATE orders SET status=?,completed_by=?,completed_at=?,result_cipher=? WHERE id=? AND hospital_id=?",
-                   (payload.status, user["id"], now, encrypt_json(payload.result) if payload.result else None, order_id, user["hospital_id"]))
+        result = payload.result or {}
+        if payload.attachment:
+            result["attachment"] = {
+                **payload.attachment.model_dump(),
+                "uploaded_at": now,
+            }
+        db.execute(
+            """UPDATE orders SET status=?,completed_by=?,completed_at=?,result_cipher=?
+               WHERE id=? AND hospital_id=?""",
+            (payload.status, user["id"], now, encrypt_json(result) if result else None,
+             order_id, user["hospital_id"]),
+        )
         _audit_clinic(db, user, f"order.{payload.status}", "order", order_id)
     return {"id": order_id, "status": payload.status, "completed_at": now}
+
+
+@router.get("/orders/{order_id}/attachment")
+def download_order_attachment(order_id: str, user: dict = Depends(get_current_user)):
+    with connect() as db:
+        row = db.execute(
+            "SELECT * FROM orders WHERE id=? AND hospital_id=?",
+            (order_id, user.get("hospital_id")),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Order not found")
+        allowed = False
+        if user["role"] == "patient":
+            patient = patient_for_user(db, user["id"], user["hospital_id"])
+            allowed = bool(patient and patient["id"] == row["patient_id"])
+        elif user["role"] == "doctor":
+            encounter = db.execute(
+                "SELECT * FROM encounters WHERE id=? AND hospital_id=?",
+                (row["encounter_id"], user["hospital_id"]),
+            ).fetchone()
+            allowed = bool(encounter and assigned_to_encounter(db, user, encounter))
+        elif user["role"] in {"nurse", "admin"}:
+            allowed = True
+        elif user["role"] == "lab":
+            allowed = row["kind"] == "test"
+        elif user["role"] == "pharmacy":
+            allowed = row["kind"] == "medication"
+        if not allowed:
+            raise HTTPException(status_code=403, detail="This role cannot access the order attachment")
+        result = decrypt_json(row["result_cipher"]) if row["result_cipher"] else {}
+        attachment = result.get("attachment")
+        if not attachment:
+            raise HTTPException(status_code=404, detail="Order has no attachment")
+        content = base64.b64decode(attachment["content_base64"], validate=True)
+        _audit_clinic(db, user, "order.attachment.read", "order", order_id)
+        return Response(
+            content=content,
+            media_type=attachment["content_type"],
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(attachment['filename'])}",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
 
 @router.post("/encounters/{encounter_id}/observations", status_code=201)
@@ -814,6 +1007,7 @@ def configure_extension(
 @router.put("/providers/me/status")
 def update_provider_status(payload: ProviderStatusRequest, user: dict = Depends(require_roles("doctor"))):
     now = utc_now().isoformat()
+    now_datetime = datetime.fromisoformat(now)
     with connect() as db:
         db.execute(
             """INSERT INTO hospital_provider_presence(user_id,hospital_id,status,updated_at)
@@ -821,6 +1015,151 @@ def update_provider_status(payload: ProviderStatusRequest, user: dict = Depends(
                status=excluded.status,updated_at=excluded.updated_at""",
             (user["id"], user["hospital_id"], payload.status, now),
         )
+        open_shift = db.execute(
+            """SELECT id,break_started_at,break_seconds FROM hospital_staff_shifts
+               WHERE user_id=? AND hospital_id=? AND ended_at IS NULL""",
+            (user["id"], user["hospital_id"]),
+        ).fetchone()
+        if payload.status == "off_duty" and open_shift:
+            break_seconds = open_shift["break_seconds"]
+            if open_shift["break_started_at"]:
+                break_seconds += int(
+                    (now_datetime - datetime.fromisoformat(open_shift["break_started_at"])).total_seconds()
+                )
+            db.execute(
+                """UPDATE hospital_staff_shifts SET ended_at=?,break_started_at=NULL,break_seconds=?
+                   WHERE id=?""",
+                (now, break_seconds, open_shift["id"]),
+            )
+        elif payload.status == "available":
+            if not open_shift:
+                db.execute(
+                    """INSERT INTO hospital_staff_shifts(id,user_id,hospital_id,started_at)
+                       VALUES(?,?,?,?)""",
+                    (str(uuid4()), user["id"], user["hospital_id"], now),
+                )
+            elif open_shift["break_started_at"]:
+                break_seconds = open_shift["break_seconds"] + int(
+                    (now_datetime - datetime.fromisoformat(open_shift["break_started_at"])).total_seconds()
+                )
+                db.execute(
+                    """UPDATE hospital_staff_shifts SET break_started_at=NULL,break_seconds=?
+                       WHERE id=?""",
+                    (break_seconds, open_shift["id"]),
+                )
+        elif payload.status == "on_break":
+            if not open_shift:
+                db.execute(
+                    """INSERT INTO hospital_staff_shifts
+                       (id,user_id,hospital_id,started_at,break_started_at)
+                       VALUES(?,?,?,?,?)""",
+                    (str(uuid4()), user["id"], user["hospital_id"], now, now),
+                )
+            elif not open_shift["break_started_at"]:
+                db.execute(
+                    "UPDATE hospital_staff_shifts SET break_started_at=? WHERE id=?",
+                    (now, open_shift["id"]),
+                )
         _audit_clinic(db, user, "provider.status", "provider", user["id"])
     return {"user_id": user["id"], "status": payload.status}
+
+
+@router.get("/staff/me/shift")
+def current_staff_shift(user: dict = Depends(require_roles(
+    "doctor", "nurse", "reception", "lab", "pharmacy", "admin",
+))):
+    with connect() as db:
+        member = next(
+            (row for row in staff_roster(db, user["hospital_id"]) if row["id"] == user["id"]),
+            None,
+        )
+        if not member:
+            raise HTTPException(status_code=404, detail="Staff membership not found")
+        return {
+            "active": member["active_shift"],
+            "status": member["duty_status"],
+            "shift_started_at": member["shift_started_at"],
+            "hours_worked": member["hours_worked"],
+        }
+
+
+@router.post("/staff/me/shift")
+def update_staff_shift(
+    payload: StaffShiftActionRequest,
+    user: dict = Depends(require_roles(
+        "doctor", "nurse", "reception", "lab", "pharmacy", "admin",
+    )),
+):
+    now = utc_now()
+    now_text = now.isoformat()
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        shift = db.execute(
+            """SELECT id,break_started_at,break_seconds FROM hospital_staff_shifts
+               WHERE user_id=? AND hospital_id=? AND ended_at IS NULL""",
+            (user["id"], user["hospital_id"]),
+        ).fetchone()
+        if payload.action == "start":
+            if shift:
+                raise HTTPException(status_code=409, detail="Your shift is already active")
+            db.execute(
+                """INSERT INTO hospital_staff_shifts(id,user_id,hospital_id,started_at)
+                   VALUES(?,?,?,?)""",
+                (str(uuid4()), user["id"], user["hospital_id"], now_text),
+            )
+            status = "available"
+        elif payload.action == "break":
+            if not shift:
+                raise HTTPException(status_code=409, detail="Start a shift before taking a break")
+            if shift["break_started_at"]:
+                raise HTTPException(status_code=409, detail="Your break is already active")
+            db.execute(
+                "UPDATE hospital_staff_shifts SET break_started_at=? WHERE id=?",
+                (now_text, shift["id"]),
+            )
+            status = "on_break"
+        elif payload.action == "resume":
+            if not shift or not shift["break_started_at"]:
+                raise HTTPException(status_code=409, detail="There is no active break to resume from")
+            break_seconds = shift["break_seconds"] + int(
+                (now - datetime.fromisoformat(shift["break_started_at"])).total_seconds()
+            )
+            db.execute(
+                """UPDATE hospital_staff_shifts SET break_started_at=NULL,break_seconds=?
+                   WHERE id=?""",
+                (break_seconds, shift["id"]),
+            )
+            status = "available"
+        else:
+            if not shift:
+                raise HTTPException(status_code=409, detail="There is no active shift to end")
+            break_seconds = shift["break_seconds"]
+            if shift["break_started_at"]:
+                break_seconds += int(
+                    (now - datetime.fromisoformat(shift["break_started_at"])).total_seconds()
+                )
+            db.execute(
+                """UPDATE hospital_staff_shifts SET ended_at=?,break_started_at=NULL,break_seconds=?
+                   WHERE id=?""",
+                (now_text, break_seconds, shift["id"]),
+            )
+            status = "off_duty"
+
+        db.execute(
+            """INSERT INTO hospital_provider_presence(user_id,hospital_id,status,updated_at)
+               VALUES(?,?,?,?) ON CONFLICT(user_id,hospital_id) DO UPDATE SET
+               status=excluded.status,updated_at=excluded.updated_at""",
+            (user["id"], user["hospital_id"], status, now_text),
+        )
+        _audit_clinic(db, user, f"staff.shift.{payload.action}", "staff_shift", user["id"])
+        member = next(
+            (row for row in staff_roster(db, user["hospital_id"]) if row["id"] == user["id"]),
+            None,
+        )
+    return {
+        "active": member["active_shift"],
+        "status": member["duty_status"],
+        "shift_started_at": member["shift_started_at"],
+        "hours_worked": member["hours_worked"],
+    }
 

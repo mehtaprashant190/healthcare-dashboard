@@ -41,3 +41,19 @@ export async function apiRequest<T = any>(path: string, method = 'GET', body?: u
   }
   return data as T;
 }
+
+export async function apiDownload(path: string): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  const hospitalId = localStorage.getItem('clinic_hospital_id');
+  if (hospitalId) headers['X-Hospital-ID'] = hospitalId;
+  const response = await fetch(`${API_BASE}${path}`, {
+    credentials: 'include',
+    headers,
+  });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    const errorMsg = data.detail ? formatErrorDetail(data.detail) : `Request failed (${response.status})`;
+    throw new Error(errorMsg);
+  }
+  return response.blob();
+}

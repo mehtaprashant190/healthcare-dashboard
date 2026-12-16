@@ -160,6 +160,18 @@ def init_db() -> None:
           created_by TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL,
           expires_at TEXT NOT NULL, accepted_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS hospital_admin_requests (
+          id TEXT PRIMARY KEY, email_key TEXT NOT NULL, email_cipher TEXT NOT NULL,
+          password_hash TEXT, request_cipher TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending'
+            CHECK(status IN ('pending','approved','rejected')),
+          created_at TEXT NOT NULL, reviewed_by TEXT REFERENCES users(id),
+          reviewed_at TEXT, hospital_id TEXT REFERENCES hospitals(id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS hospital_admin_requests_pending_email_idx
+          ON hospital_admin_requests(email_key) WHERE status='pending';
+        CREATE INDEX IF NOT EXISTS hospital_admin_requests_status_idx
+          ON hospital_admin_requests(status,created_at);
         CREATE TABLE IF NOT EXISTS support_access_grants (
           id TEXT PRIMARY KEY, hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
           owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -190,6 +202,16 @@ def init_db() -> None:
           status TEXT NOT NULL DEFAULT 'available', updated_at TEXT NOT NULL,
           PRIMARY KEY(user_id,hospital_id)
         );
+        CREATE TABLE IF NOT EXISTS hospital_staff_shifts (
+          id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+          hospital_id TEXT NOT NULL REFERENCES hospitals(id) ON DELETE CASCADE,
+          started_at TEXT NOT NULL, ended_at TEXT, break_started_at TEXT,
+          break_seconds INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS hospital_staff_one_open_shift_idx
+          ON hospital_staff_shifts(user_id,hospital_id) WHERE ended_at IS NULL;
+        CREATE INDEX IF NOT EXISTS hospital_staff_shifts_history_idx
+          ON hospital_staff_shifts(user_id,hospital_id,started_at DESC);
         CREATE TABLE IF NOT EXISTS encounters (
           id TEXT PRIMARY KEY, patient_id TEXT NOT NULL REFERENCES patients(id),
           requested_doctor_id TEXT, assigned_doctor_id TEXT, selected_specialty TEXT,

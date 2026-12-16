@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, Building2, Clipboard, LogOut, RefreshCw, Shield, ShieldAlert } from 'lucide-react';
+import { Activity, Building2, Clipboard, LogOut, RefreshCw, Shield, ShieldAlert, Trash2 } from 'lucide-react';
 import { SignedInUser } from './AuthGate';
 import { apiRequest } from '../services/clinicApi';
 
@@ -20,6 +20,15 @@ type SupportGrant = {
   expires_at: string;
 };
 
+type HospitalAdminApplication = {
+  id: string;
+  email: string;
+  full_name: string;
+  hospital_name: string;
+  hospital_slug: string;
+  created_at: string;
+};
+
 interface Props {
   user: SignedInUser;
   onLogout: () => void;
@@ -29,6 +38,11 @@ const fieldClass = 'w-full rounded-xl border border-slate-700 bg-slate-950 px-3 
 
 export const PlatformOwnerWorkspace: React.FC<Props> = ({ user, onLogout }) => {
   const [hospitals, setHospitals] = useState<Hospital[]>([]);
+  const [adminApplications, setAdminApplications] = useState<HospitalAdminApplication[]>([]);
+  const [hospitalStaff, setHospitalStaff] = useState<Record<string, Record<string, unknown>[]>>({});
+  const [expandedStaffHospital, setExpandedStaffHospital] = useState('');
+  const [deleteHospital, setDeleteHospital] = useState<Hospital | null>(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState('');
   const [grants, setGrants] = useState<SupportGrant[]>([]);
   const [auditEvents, setAuditEvents] = useState<Record<string, unknown>[]>([]);
   const [hospitalName, setHospitalName] = useState('');
@@ -43,19 +57,22 @@ export const PlatformOwnerWorkspace: React.FC<Props> = ({ user, onLogout }) => {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
+  const [reviewingApplicationId, setReviewingApplicationId] = useState('');
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const [hospitalRows, grantRows, auditRows] = await Promise.all([
+      const [hospitalRows, grantRows, auditRows, applicationRows] = await Promise.all([
         apiRequest<Hospital[]>('/api/auth/platform/hospitals'),
         apiRequest<SupportGrant[]>('/api/auth/platform/support-access'),
         apiRequest<Record<string, unknown>[]>('/api/auth/platform/audit-events?limit=100'),
+        apiRequest<HospitalAdminApplication[]>('/api/auth/platform/hospital-admin-requests'),
       ]);
       setHospitals(hospitalRows);
       setGrants(grantRows);
       setAuditEvents(auditRows);
+      setAdminApplications(applicationRows);
       if (!inviteHospital && hospitalRows.length) setInviteHospital(hospitalRows[0].id);
       if (!grantHospital && hospitalRows.length) setGrantHospital(hospitalRows[0].id);
     } catch (reason) {
@@ -99,6 +116,30 @@ export const PlatformOwnerWorkspace: React.FC<Props> = ({ user, onLogout }) => {
       setInviteEmail('');
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Unable to create invitation.');
+    }
+  };
+
+  const decideAdminApplication = async (
+    application: HospitalAdminApplication,
+    decision: 'approve' | 'reject',
+  ) => {
+    setError('');
+    setNotice('');
+    setReviewingApplicationId(application.id);
+    try {
+      await apiRequest(
+        `/api/auth/platform/hospital-admin-requests/${application.id}/decision`,
+        'POST',
+        { decision },
+      );
+      setNotice(decision === 'approve'
+        ? `${application.hospital_name} created and ${application.full_name} approved as its hospital administrator.`
+        : `Application from ${application.full_name} was rejected.`);
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Unable to review hospital administrator application.');
+    } finally {
+      setReviewingApplicationId('');
     }
   };
 
@@ -163,6 +204,44 @@ export const PlatformOwnerWorkspace: React.FC<Props> = ({ user, onLogout }) => {
     }
   };
 
+  const showHospitalStaff = async (hospital: Hospital) => {
+    if (expandedStaffHospital === hospital.id) {
+      setExpandedStaffHospital('');
+      return;
+    }
+    setError('');
+    setExpandedStaffHospital(hospital.id);
+    if (hospitalStaff[hospital.id]) return;
+    try {
+      const staff = await apiRequest<Record<string, unknown>[]>(
+        `/api/auth/platform/hospitals/${hospital.id}/staff`,
+      );
+      setHospitalStaff(current => ({ ...current, [hospital.id]: staff }));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Unable to load hospital staff.');
+    }
+  };
+
+  const permanentlyRemoveHospital = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!deleteHospital || deleteConfirmation !== deleteHospital.slug) return;
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest(
+        `/api/auth/platform/hospitals/${deleteHospital.id}`,
+        'DELETE',
+        { confirmation_slug: deleteConfirmation },
+      );
+      setDeleteHospital(null);
+      setDeleteConfirmation('');
+      setNotice(`${deleteHospital.name} and its tenant-scoped clinical data were permanently removed. Shared patient identities and audit metadata were retained.`);
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Unable to permanently remove hospital.');
+    }
+  };
+
   return (
     <main className="min-h-screen bg-slate-950 px-4 py-6 text-slate-100 sm:px-8">
       <div className="mx-auto max-w-6xl space-y-6">
@@ -187,6 +266,64 @@ export const PlatformOwnerWorkspace: React.FC<Props> = ({ user, onLogout }) => {
 
         {error && <div role="alert" className="rounded-xl border border-red-800 bg-red-950/40 p-3 text-sm text-red-200">{error}</div>}
         {notice && <div role="status" className="rounded-xl border border-emerald-800 bg-emerald-950/40 p-3 text-sm text-emerald-200">{notice}</div>}
+
+        <section className="rounded-2xl border border-cyan-900/70 bg-slate-900 p-5">
+          <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold">Hospital administrator applications</h2>
+              <p className="mt-1 text-xs text-slate-400">
+                Review the applicant and organization details before approval. Approval creates the hospital workspace and activates the administrator account.
+              </p>
+              <p className="mt-1 text-xs text-amber-300">
+                Applicant identity and hospital credentials are not independently verified by this prototype; verify them before approving.
+              </p>
+              <p className="mt-1 text-xs text-slate-500">
+                Approval and rejection notices are not emailed; contact applicants using your organization’s verified process.
+              </p>
+            </div>
+            <span className="rounded-full border border-amber-800 bg-amber-950/40 px-2.5 py-1 text-xs text-amber-200">
+              {adminApplications.length} pending
+            </span>
+          </div>
+          <div className="space-y-3">
+            {adminApplications.map(application => (
+              <article key={application.id} className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div>
+                    <h3 className="font-semibold text-white">{application.hospital_name}</h3>
+                    <p className="mt-1 text-sm text-slate-300">{application.full_name} · {application.email}</p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Requested URL: /{application.hospital_slug} · Submitted {new Date(application.created_at).toLocaleString()}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={reviewingApplicationId === application.id}
+                      onClick={() => void decideAdminApplication(application, 'approve')}
+                      className="rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-600 disabled:opacity-50"
+                    >
+                      Approve &amp; create hospital
+                    </button>
+                    <button
+                      type="button"
+                      disabled={reviewingApplicationId === application.id}
+                      onClick={() => void decideAdminApplication(application, 'reject')}
+                      className="rounded-lg border border-rose-800 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-950/40 disabled:opacity-50"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              </article>
+            ))}
+            {!adminApplications.length && (
+              <p className="rounded-xl border border-slate-800 bg-slate-950 p-4 text-sm text-slate-400">
+                No applications are waiting for review.
+              </p>
+            )}
+          </div>
+        </section>
 
         <section className="grid gap-6 lg:grid-cols-2">
           <form onSubmit={createHospital} className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900 p-5">
@@ -225,20 +362,85 @@ export const PlatformOwnerWorkspace: React.FC<Props> = ({ user, onLogout }) => {
           <h2 className="mb-4 text-lg font-semibold">Hospitals</h2>
           <div className="space-y-2">
             {hospitals.map(hospital => (
-              <div key={hospital.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950 p-3">
-                <div>
-                  <p className="font-semibold">{hospital.name} <span className="ml-2 text-xs text-slate-400">/{hospital.slug}</span></p>
-                  <p className="text-xs text-slate-400">{hospital.member_count} active members · {hospital.admin_count} administrators · {hospital.status}</p>
+              <article key={hospital.id} className="rounded-xl border border-slate-800 bg-slate-950 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="font-semibold">{hospital.name} <span className="ml-2 text-xs text-slate-400">/{hospital.slug}</span></p>
+                    <p className="text-xs text-slate-400">{hospital.member_count} active members · {hospital.admin_count} administrators · {hospital.status}</p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={() => void showHospitalStaff(hospital)}
+                      className="rounded-lg border border-cyan-800 px-3 py-1.5 text-xs text-cyan-200">
+                      {expandedStaffHospital === hospital.id ? 'Hide staff' : 'View staff'}
+                    </button>
+                    <button onClick={() => void changeHospitalStatus(hospital)}
+                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200">
+                      {hospital.status === 'active' ? 'Suspend access' : 'Reactivate'}
+                    </button>
+                    <button onClick={() => {
+                      setDeleteHospital(hospital);
+                      setDeleteConfirmation('');
+                    }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-900 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-950/40">
+                      <Trash2 className="h-3.5 w-3.5" /> Permanently remove
+                    </button>
+                  </div>
                 </div>
-                <button onClick={() => void changeHospitalStatus(hospital)}
-                  className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200">
-                  {hospital.status === 'active' ? 'Suspend access' : 'Reactivate'}
-                </button>
-              </div>
+                {expandedStaffHospital === hospital.id && (
+                  <div className="mt-3 space-y-2 border-t border-slate-800 pt-3">
+                    {(hospitalStaff[hospital.id] || []).map((member, index) => (
+                      <div key={String(member.id || index)} className="grid gap-2 rounded-lg border border-slate-800 bg-slate-900 p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-medium text-slate-100">{String(member.full_name || 'Staff member')}</p>
+                          <p className="text-xs capitalize text-slate-400">
+                            {String(member.role || 'staff').replaceAll('_', ' ')} · membership {String(member.membership_status)}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
+                          <span>{member.on_duty ? (member.duty_status === 'on_break' ? 'On break' : 'On duty') : 'Off duty'}</span>
+                          <span>{Number(member.hours_worked || 0).toFixed(2)} h worked</span>
+                        </div>
+                      </div>
+                    ))}
+                    {!hospitalStaff[hospital.id]?.length && (
+                      <p className="text-xs text-slate-400">No staff memberships registered.</p>
+                    )}
+                  </div>
+                )}
+              </article>
             ))}
             {!hospitals.length && <p className="text-sm text-slate-400">No hospitals have been created.</p>}
           </div>
         </section>
+
+        {deleteHospital && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4" role="presentation">
+            <form onSubmit={event => void permanentlyRemoveHospital(event)}
+              className="w-full max-w-lg space-y-4 rounded-2xl border border-rose-800 bg-slate-950 p-6 shadow-2xl"
+              role="dialog" aria-modal="true" aria-labelledby="delete-hospital-title">
+              <div>
+                <h2 id="delete-hospital-title" className="text-xl font-bold text-rose-200">Permanently remove {deleteHospital.name}?</h2>
+                <p className="mt-2 text-sm leading-relaxed text-slate-300">
+                  This irreversibly deletes this hospital’s clinical records, orders, observations, payments, and memberships. Shared patient identities remain, and audit metadata is retained. Suspended hospitals can be reactivated instead.
+                </p>
+                <p className="mt-3 text-sm text-slate-400">Type <code className="rounded bg-slate-800 px-1.5 py-0.5 text-rose-200">{deleteHospital.slug}</code> to confirm.</p>
+              </div>
+              <input autoFocus required className={fieldClass} value={deleteConfirmation}
+                onChange={event => setDeleteConfirmation(event.target.value)} />
+              <div className="flex flex-wrap justify-end gap-2">
+                <button type="button" className="rounded-xl border border-slate-700 px-4 py-2.5 text-sm text-slate-200"
+                  onClick={() => {
+                    setDeleteHospital(null);
+                    setDeleteConfirmation('');
+                  }}>Cancel</button>
+                <button type="submit" disabled={deleteConfirmation !== deleteHospital.slug}
+                  className="rounded-xl bg-rose-800 px-4 py-2.5 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
+                  Delete hospital and its records
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
 
         <section className="grid gap-6 lg:grid-cols-2">
           <form onSubmit={grantSupport} className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900 p-5">

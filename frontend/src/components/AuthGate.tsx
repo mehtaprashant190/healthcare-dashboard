@@ -47,6 +47,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
   const [name, setName] = useState('');
   const [role, setRole] = useState('patient');
   const [hospitalId, setHospitalId] = useState(localStorage.getItem('clinic_hospital_id') || '');
+  const [applicationHospitalName, setApplicationHospitalName] = useState('');
+  const [applicationHospitalSlug, setApplicationHospitalSlug] = useState('');
   const [hospitals, setHospitals] = useState<HospitalOption[]>([]);
   const [invitationToken, setInvitationToken] = useState('');
   const [specialty, setSpecialty] = useState('Emergency Medicine');
@@ -113,6 +115,22 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
         return;
       }
       if (mode === 'signup') {
+        if (role === 'hospital_admin') {
+          if (password !== confirmPassword) throw new Error('The passwords do not match.');
+          await apiRequest('/api/auth/hospital-admin-requests', 'POST', {
+            email,
+            password,
+            full_name: name,
+            hospital_name: applicationHospitalName,
+            hospital_slug: applicationHospitalSlug || null,
+            consent,
+          });
+          setPassword('');
+          setConfirmPassword('');
+          setMode('signin');
+          setMessage('Your hospital administrator application has been submitted for platform-owner approval. You can sign in after approval.');
+          return;
+        }
         const result = await apiRequest<{ status: string; message: string }>('/api/auth/signup', 'POST', {
           email,
           password,
@@ -154,6 +172,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
   const signInMode = mode === 'signin';
   const setupMode = mode === 'setup-admin';
   const invitationMode = mode === 'accept-invitation';
+  const hospitalAdminRequest = mode === 'signup' && role === 'hospital_admin';
 
   return (
     <main className="relative flex min-h-screen w-full flex-col justify-between overflow-x-hidden bg-slate-950 px-4 py-8 sm:px-6 lg:px-12 text-slate-100">
@@ -270,7 +289,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                       ? 'Access clinical records, orders, and real-time queues.'
                       : invitationMode
                       ? 'Use the secure invitation token from your hospital.'
-                      : 'Register as clinical staff or emergency patient.'}
+                      : 'Register as clinical staff, patient, or apply to administer a hospital.'}
                   </p>
                 </div>
 
@@ -340,6 +359,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                             <option value="reception">Reception / Staff (Requires admin verification)</option>
                             <option value="lab">Laboratory Staff (Requires admin verification)</option>
                             <option value="pharmacy">Pharmacy Staff (Requires admin verification)</option>
+                            <option value="hospital_admin">Hospital Administrator (Requires platform-owner approval)</option>
                           </select>
                         </div>
 
@@ -384,6 +404,36 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                               </select>
                             </div>
                           </div>
+                        ) : hospitalAdminRequest ? (
+                          <div className="space-y-3">
+                            <div>
+                              <label className={labelClass}>Hospital name</label>
+                              <input
+                                required
+                                minLength={2}
+                                maxLength={120}
+                                value={applicationHospitalName}
+                                onChange={event => setApplicationHospitalName(event.target.value)}
+                                placeholder="Your hospital or healthcare organization"
+                                className={fieldClass}
+                              />
+                            </div>
+                            <div>
+                              <label className={labelClass}>Preferred hospital URL name (optional)</label>
+                              <input
+                                minLength={2}
+                                maxLength={80}
+                                pattern="[a-z0-9]+(-[a-z0-9]+)*"
+                                value={applicationHospitalSlug}
+                                onChange={event => setApplicationHospitalSlug(event.target.value)}
+                                placeholder="e.g. northside-hospital"
+                                className={fieldClass}
+                              />
+                            </div>
+                            <p className="rounded-xl border border-amber-800/70 bg-amber-950/20 p-3 text-xs leading-relaxed text-amber-200">
+                              Your account and hospital workspace will remain inactive until a platform owner reviews and approves this application.
+                            </p>
+                          </div>
                         ) : (
                           <div>
                             <label className={labelClass}>Specialty / Clinical Department</label>
@@ -411,7 +461,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                       </>
                     )}
 
-                    {(mode === 'signup' || signInMode) && (
+                    {(signInMode || (mode === 'signup' && role !== 'hospital_admin')) && (
                       <div>
                         <label className={labelClass}>Hospital</label>
                         <select
@@ -467,7 +517,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                   )}
                 </div>
 
-                {(setupMode || invitationMode) && (
+                {(setupMode || invitationMode || hospitalAdminRequest) && (
                   <div>
                     <label className={labelClass}>Confirm password</label>
                     <input
@@ -531,6 +581,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
                     ? 'Create Platform Owner'
                     : invitationMode
                     ? 'Accept Invitation'
+                    : hospitalAdminRequest
+                    ? 'Submit for Owner Approval'
                     : 'Complete Registration'}
                 </button>
               </form>

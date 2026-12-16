@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SignedInUser } from './AuthGate';
-import { apiRequest, formatErrorDetail } from '../services/clinicApi';
+import { apiDownload, apiRequest, formatErrorDetail } from '../services/clinicApi';
 import {
   Activity,
+  Building2,
   Users,
   Clock,
   AlertTriangle,
@@ -20,9 +21,20 @@ import {
   Eye,
   FileText,
   AlertOctagon,
+  Download,
+  Printer,
+  Plus,
+  Trash2,
 } from 'lucide-react';
 
 type Row = Record<string, any>;
+
+const createOrderItem = (kind: string): Row =>
+  kind === 'medication'
+    ? { medicine: '', dose: '', route: '', frequency: '', duration: '', quantity: '' }
+    : kind === 'advice'
+      ? { title: '' }
+      : { test: '' };
 
 const inputClass =
   'w-full rounded-xl border border-slate-700/80 bg-slate-950 px-3.5 py-2.5 text-sm sm:text-base text-white placeholder:text-slate-600 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 transition';
@@ -30,6 +42,95 @@ const btnClass =
   'rounded-xl bg-cyan-700 hover:bg-cyan-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50 transition shadow-sm';
 const cardClass = 'rounded-2xl border border-slate-800 bg-slate-900/95 p-5 sm:p-6 shadow-xl backdrop-blur-sm';
 const commaList = (value: string) => value.split(',').map(x => x.trim()).filter(Boolean);
+const recordFieldLabels: Record<string, string> = {
+  age_months: 'Age in months',
+  blood_pressure_dia: 'Diastolic blood pressure',
+  blood_pressure_sys: 'Systolic blood pressure',
+  chief_complaint: 'Chief complaint',
+  consciousness_level: 'Consciousness',
+  current_medications: 'Current medications',
+  medical_history: 'Relevant medical history',
+  oxygen_saturation: 'Oxygen saturation',
+  pain_level: 'Pain level',
+  patient_or_carer_concern: 'Patient or carer concern',
+  respiratory_rate: 'Respiratory rate',
+  risk_factors: 'Risk factors',
+  supplemental_oxygen: 'Supplemental oxygen',
+  temperature_c: 'Temperature',
+};
+const recordFieldLabel = (key: string) =>
+  recordFieldLabels[key] || key.replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase());
+const recordValue = (value: unknown): React.ReactNode => {
+  if (value === null || value === undefined || value === '') return <span className="text-slate-500">Not recorded</span>;
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (Array.isArray(value)) {
+    if (!value.length) return <span className="text-slate-500">None recorded</span>;
+    if (value.every(item => ['string', 'number', 'boolean'].includes(typeof item))) {
+      return (
+        <div className="flex flex-wrap gap-1.5">
+          {value.map((item, index) => (
+            <span key={`${String(item)}-${index}`} className="rounded-full border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200">
+              {String(item)}
+            </span>
+          ))}
+        </div>
+      );
+    }
+    return <div className="space-y-2">{value.map((item, index) => <div key={index}>{recordValue(item)}</div>)}</div>;
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, child]) => child !== null && child !== undefined && child !== '');
+    if (!entries.length) return <span className="text-slate-500">None recorded</span>;
+    return (
+      <dl className="grid gap-3 sm:grid-cols-2">
+        {entries.map(([key, child]) => (
+          <div key={key} className="min-w-0 rounded-lg border border-slate-800 bg-slate-900/70 p-3">
+            <dt className="mb-1 text-xs font-medium text-slate-400">{recordFieldLabel(key)}</dt>
+            <dd className="break-words text-sm text-slate-100">{recordValue(child)}</dd>
+          </div>
+        ))}
+      </dl>
+    );
+  }
+  return String(value);
+};
+const readableRecordType = (type: string) =>
+  type.replaceAll('_', ' ').replace(/\b\w/g, letter => letter.toUpperCase());
+const escapeHtml = (value: unknown) =>
+  String(value ?? '').replace(/[&<>"']/g, character => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[character] || character);
+
+const orderDocument = (orders: Row[], patientName: string, hospitalName: string) => {
+  const order = orders[0];
+  const plural = orders.length > 1;
+  const title = order.kind === 'medication'
+    ? `Medication prescription${plural ? 's' : ''}`
+    : order.kind === 'test' ? `Diagnostic test order${plural ? 's' : ''}` : 'Clinical advice';
+  const details = orders.map((item, index) => {
+    const itemDetails = Object.entries(item.details || {})
+      .filter(([key]) => key !== 'bundle_id')
+      .map(([key, value]) => `<p><strong>${escapeHtml(key.replaceAll('_', ' '))}:</strong> ${escapeHtml(value)}</p>`)
+      .join('');
+    return `<section><h2>${plural ? `${index + 1}. ` : ''}${escapeHtml(item.details?.medicine || item.details?.test || item.details?.title || title)}</h2>${itemDetails}</section>`;
+  }).join('');
+  return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>
+    <style>body{font:16px Arial,sans-serif;max-width:760px;margin:40px auto;color:#111}
+    h1{font-size:24px}hr{border:0;border-top:1px solid #bbb;margin:20px 0}
+    .muted{color:#555;font-size:13px}</style></head><body>
+    <h1>${escapeHtml(title)}</h1><p>${escapeHtml(hospitalName)}</p><hr>
+    <p><strong>Patient:</strong> ${escapeHtml(patientName)}</p>
+    <p><strong>Patient ID:</strong> ${escapeHtml(order.patient_number)}</p>
+    <p><strong>Issued:</strong> ${escapeHtml(new Date(order.created_at).toLocaleString())}</p>
+    ${details}<hr><p><strong>Prescriber:</strong> ${escapeHtml(order.prescriber_name || 'Hospital clinician')}</p>
+    <p class="muted">This order was issued by the patient's hospital clinician. Contact the issuing hospital if clarification is needed.</p>
+    </body></html>`;
+};
 
 interface Props {
   user: SignedInUser;
@@ -69,15 +170,19 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
   const [doctorQueues, setDoctorQueues] = useState<Row[]>([]);
   const [encounters, setEncounters] = useState<Row[]>([]);
   const [orders, setOrders] = useState<Row[]>([]);
+  const [workOrderFiles, setWorkOrderFiles] = useState<Record<string, File | undefined>>({});
   const [alerts, setAlerts] = useState<Row[]>([]);
   const [payments, setPayments] = useState<Row[]>([]);
   const [pendingStaff, setPendingStaff] = useState<Row[]>([]);
+  const [staffRoster, setStaffRoster] = useState<Row[]>([]);
+  const [shift, setShift] = useState<Row | null>(null);
   const [auditEvents, setAuditEvents] = useState<Row[]>([]);
   const [extensions, setExtensions] = useState<Row[]>([]);
   const [hospitalOptions, setHospitalOptions] = useState<Row[]>([]);
   const [fees, setFees] = useState<Row>({ configured: false });
   const [selected, setSelected] = useState<Row | null>(null);
   const [history, setHistory] = useState<Row | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -110,8 +215,9 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
     supplemental_oxygen: false,
   });
   const [orderKind, setOrderKind] = useState('test');
-  const [orderTest, setOrderTest] = useState('');
+  const [orderItems, setOrderItems] = useState<Row[]>([createOrderItem('test')]);
   const [orderDetails, setOrderDetails] = useState('');
+  const [orderPatientSearch, setOrderPatientSearch] = useState('');
   const [note, setNote] = useState('');
   const [priorityInput, setPriorityInput] = useState('');
   const [priorityReason, setPriorityReason] = useState('');
@@ -140,6 +246,7 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
   // Search & Filters for Queue
   const [queueSearch, setQueueSearch] = useState('');
   const [urgencyFilter, setUrgencyFilter] = useState<string>('all');
+  const sceneRef = useRef<HTMLDivElement>(null);
 
   const run = useCallback(async (fn: () => Promise<void>) => {
     setError('');
@@ -200,15 +307,22 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
           setPayments(await apiRequest<Row[]>('/api/clinic/payments'));
         }
         if (user.role === 'admin') {
-          const [staff, fee, hospitalExtensions] = await Promise.all([
+          const [staff, roster, fee, hospitalExtensions] = await Promise.all([
             apiRequest<Row[]>('/api/auth/pending-staff'),
+            apiRequest<Row[]>('/api/clinic/admin/staff'),
             apiRequest<Row>('/api/clinic/settings/visit-fee'),
             apiRequest<Row[]>('/api/clinic/settings/extensions'),
           ]);
           setPendingStaff(staff);
+          setStaffRoster(roster);
           setFees(fee);
           setExtensions(hospitalExtensions);
         }
+      }
+      if (user.role !== 'patient') {
+        setShift(await apiRequest<Row>('/api/clinic/staff/me/shift'));
+      } else {
+        setShift(null);
       }
     });
     setLoading(false);
@@ -218,11 +332,17 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
     refresh();
   }, [refresh]);
 
-  const loadHistory = async (patientId: string) =>
-    run(async () => {
-      const result = await apiRequest<Row>(`/api/clinic/patients/${patientId}/history`);
-      setHistory(result);
-    });
+  const loadHistory = async (patientId: string) => {
+    setHistoryLoading(true);
+    try {
+      await run(async () => {
+        const result = await apiRequest<Row>(`/api/clinic/patients/${patientId}/history`);
+        setHistory(result);
+      });
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
 
   const intakePayload = useMemo(
     () => ({
@@ -328,6 +448,101 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
     });
   }, [queue, queueSearch, urgencyFilter]);
 
+  const patientOrderGroups = useMemo(() => {
+    const groups = new Map<string, { id: string; orders: Row[] }>();
+    for (const order of orders) {
+      const bundleId = order.details?.bundle_id;
+      const groupId = bundleId ? `bundle:${bundleId}` : `order:${order.id}`;
+      const group = groups.get(groupId);
+      if (group) group.orders.push(order);
+      else groups.set(groupId, { id: groupId, orders: [order] });
+    }
+    return Array.from(groups.values());
+  }, [orders]);
+  const workOrders = useMemo(
+    () => orders.filter(order => order.kind === (user.role === 'lab' ? 'test' : 'medication')),
+    [orders, user.role],
+  );
+
+  const updateOrderItem = (index: number, field: string, value: string) => {
+    setOrderItems(items => items.map((item, itemIndex) =>
+      itemIndex === index ? { ...item, [field]: value } : item
+    ));
+  };
+
+  const addOrderItem = () => {
+    setOrderItems(items => [...items, createOrderItem(orderKind)]);
+  };
+
+  const removeOrderItem = (index: number) => {
+    setOrderItems(items => items.filter((_, itemIndex) => itemIndex !== index));
+  };
+
+  const updateShift = (action: 'start' | 'break' | 'resume' | 'end') =>
+    run(async () => {
+      const result = await apiRequest<Row>('/api/clinic/staff/me/shift', 'POST', { action });
+      setShift(result);
+      await refresh();
+      setNotice(action === 'start'
+        ? 'Shift started.'
+        : action === 'end'
+          ? 'Shift ended and work hours recorded.'
+          : action === 'break'
+            ? 'Break started.'
+            : 'Shift resumed.');
+    });
+
+  const completeWorkOrder = (order: Row) =>
+    run(async () => {
+      const file = workOrderFiles[order.id];
+      let attachment;
+      if (file) {
+        if (file.size > 5 * 1024 * 1024) throw new Error('Attachments must be 5 MB or smaller.');
+        const encoded = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error('Unable to read the selected attachment.'));
+          reader.onload = () => {
+            const result = String(reader.result || '');
+            const separator = result.indexOf(',');
+            if (separator < 0) reject(new Error('Unable to encode the selected attachment.'));
+            else resolve(result.slice(separator + 1));
+          };
+          reader.readAsDataURL(file);
+        });
+        attachment = {
+          filename: file.name,
+          content_type: file.type || 'application/octet-stream',
+          content_base64: encoded,
+        };
+      }
+      const status = user.role === 'lab' ? 'completed' : 'dispensed';
+      if (attachment && !['application/pdf', 'image/png', 'image/jpeg', 'text/plain', 'text/csv'].includes(attachment.content_type)) {
+        throw new Error('Choose a PDF, PNG, JPEG, text, or CSV attachment.');
+      }
+      await apiRequest(`/api/clinic/orders/${order.id}/complete`, 'POST', {
+        status,
+        attachment,
+      });
+      setWorkOrderFiles(files => {
+        const remaining = { ...files };
+        delete remaining[order.id];
+        return remaining;
+      });
+      await refresh();
+      setNotice(user.role === 'lab' ? 'Test order completed.' : 'Prescription marked dispensed.');
+    });
+
+  const downloadOrderAttachment = (orderId: string, filename: string) =>
+    run(async () => {
+      const blob = await apiDownload(`/api/clinic/orders/${orderId}/attachment`);
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+
   const panelTitle =
     user.role === 'patient'
       ? 'Patient Care Portal'
@@ -337,7 +552,7 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
     <div className="min-h-screen w-full bg-slate-950 text-slate-100 flex flex-col antialiased">
       {/* Top Full-Width Navigation Bar */}
       <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-slate-950/95 backdrop-blur-md px-4 sm:px-6 lg:px-10 py-3.5">
-        <div className="mx-auto flex w-full max-w-[1720px] flex-wrap items-center justify-between gap-4">
+        <div className="mx-auto flex w-full min-w-0 max-w-[1720px] flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-tr from-cyan-600 to-blue-500 text-white shadow-md shadow-cyan-500/20">
               <Activity className="h-6 w-6" />
@@ -355,13 +570,19 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
             </div>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex min-w-0 flex-wrap items-center justify-end gap-3">
+            {user.hospital_name && (
+              <span className="inline-flex max-w-full items-center gap-2 rounded-xl border border-cyan-900/70 bg-cyan-950/30 px-3 py-2 text-sm font-semibold text-cyan-200">
+                <Building2 className="h-4 w-4 shrink-0" />
+                <span className="truncate">{user.hospital_name}</span>
+              </span>
+            )}
             {(user.memberships?.filter(membership => membership.status === 'active').length || 0) > 1 && (
               <label className="flex items-center gap-2 text-xs font-medium text-slate-300">
                 <span>Hospital</span>
                 <select
                   aria-label="Select hospital"
-                  className="max-w-56 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-xs text-white"
+                  className="max-w-56 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-white"
                   value={user.hospital_id || ''}
                   onChange={event => {
                     void onSwitchHospital(event.target.value).catch(reason => {
@@ -377,24 +598,29 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                 </select>
               </label>
             )}
-            {user.role === 'doctor' && (
-              <label className="flex items-center gap-2 text-xs font-medium text-slate-300 bg-slate-900 border border-slate-700 px-3 py-1.5 rounded-xl">
-                <span>Duty Status:</span>
-                <select
-                  className="rounded-lg border border-slate-600 bg-slate-950 px-2 py-1 text-xs font-semibold text-white focus:outline-none focus:border-cyan-400"
-                  value={doctors.find(d => d.id === user.id)?.status || 'available'}
-                  onChange={e =>
-                    run(async () => {
-                      await apiRequest('/api/clinic/providers/me/status', 'PUT', { status: e.target.value });
-                      await refresh();
-                    })
-                  }
-                >
-                  <option value="available">Available</option>
-                  <option value="on_break">On Break</option>
-                  <option value="off_duty">Off Duty</option>
-                </select>
-              </label>
+            {user.role !== 'patient' && shift && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 px-3 py-2">
+                <span className="text-xs text-slate-300">
+                  {shift.status === 'off_duty' ? 'Off duty' : shift.status === 'on_break' ? 'On break' : 'On duty'}
+                  {' · '}{Number(shift.hours_worked || 0).toFixed(2)} h
+                </span>
+                {!shift.active ? (
+                  <button type="button" className="rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white"
+                    onClick={() => void updateShift('start')}>Start shift</button>
+                ) : (
+                  <>
+                    {shift.status === 'on_break' ? (
+                      <button type="button" className="rounded-lg border border-cyan-700 px-3 py-1.5 text-xs font-semibold text-cyan-200"
+                        onClick={() => void updateShift('resume')}>Resume</button>
+                    ) : (
+                      <button type="button" className="rounded-lg border border-amber-700 px-3 py-1.5 text-xs font-semibold text-amber-200"
+                        onClick={() => void updateShift('break')}>Break</button>
+                    )}
+                    <button type="button" className="rounded-lg border border-rose-800 px-3 py-1.5 text-xs font-semibold text-rose-200"
+                      onClick={() => void updateShift('end')}>End shift</button>
+                  </>
+                )}
+              </div>
             )}
 
             <div className="hidden sm:flex flex-col text-right">
@@ -413,8 +639,49 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
       </header>
 
       {/* Main Workspace Area */}
-      <main className="mx-auto w-full max-w-[1720px] flex-1 space-y-6 px-4 sm:px-6 lg:px-10 py-6">
-        
+      <main className="mx-auto w-full min-w-0 max-w-[1720px] flex-1 space-y-6 overflow-x-clip px-3 py-4 sm:px-6 sm:py-6 lg:px-8">
+        <section
+          className="clinical-scene"
+          aria-label="Interactive clinical workspace overview"
+          onPointerMove={event => {
+            if (!sceneRef.current) return;
+            const bounds = event.currentTarget.getBoundingClientRect();
+            const x = (event.clientX - bounds.left) / bounds.width - 0.5;
+            const y = (event.clientY - bounds.top) / bounds.height - 0.5;
+            sceneRef.current.style.setProperty('--tilt-x', `${y * -5}deg`);
+            sceneRef.current.style.setProperty('--tilt-y', `${x * 7}deg`);
+          }}
+          onPointerLeave={() => {
+            sceneRef.current?.style.setProperty('--tilt-x', '0deg');
+            sceneRef.current?.style.setProperty('--tilt-y', '0deg');
+          }}
+        >
+          <div className="clinical-scene__surface" ref={sceneRef}>
+            <div className="clinical-scene__copy">
+              <span className="clinical-scene__eyebrow"><span /> HEALTHCARE WORKSPACE</span>
+              <h2>Care, connected.</h2>
+              <p>
+                A clearer view of the people, decisions, and next steps moving through your care journey.
+              </p>
+              <div className="clinical-scene__metrics">
+                <span><strong>{user.role === 'patient' ? encounters.length : queue.length}</strong>{user.role === 'patient' ? 'your visits' : 'active cases'}</span>
+                <span><strong>{orders.length}</strong>{user.role === 'pharmacy' ? 'prescriptions' : user.role === 'lab' ? 'test requests' : 'care orders'}</span>
+              </div>
+            </div>
+            <div className="clinical-scene__visual" aria-hidden="true">
+              <div className="clinical-scene__orbit clinical-scene__orbit--outer" />
+              <div className="clinical-scene__orbit clinical-scene__orbit--inner" />
+              <div className="clinical-scene__orb">
+                <div className="clinical-scene__orb-glow" />
+                <HeartPulse className="clinical-scene__pulse-icon" />
+              </div>
+              <span className="clinical-scene__node clinical-scene__node--top" />
+              <span className="clinical-scene__node clinical-scene__node--bottom" />
+            </div>
+            <span className="clinical-scene__hint">MOVE TO EXPLORE <span>↗</span></span>
+          </div>
+        </section>
+
         {/* Banner Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800/80 bg-slate-900/60 px-4 py-2.5 backdrop-blur-sm">
           <div className="flex items-center gap-2 text-xs text-amber-300">
@@ -830,7 +1097,7 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                                   Reassign Doctor
                                 </label>
                                 <select
-                                  className={inputClass}
+                                  className={`${inputClass} text-base`}
                                   value={assignId}
                                   onChange={e => setAssignId(e.target.value)}
                                 >
@@ -887,6 +1154,51 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                 </section>
 
                 {/* Medical Record Chart Detail View */}
+                {selected && user.role === 'reception' && (
+                  <section className={cardClass} aria-live="polite">
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-4">
+                      <div>
+                        <p className="text-xs font-semibold uppercase tracking-wider text-cyan-300">Reception details</p>
+                        <h2 className="mt-1 text-xl font-bold text-white">
+                          {selected.patient?.full_name || 'Patient'} · {selected.patient_number}
+                        </h2>
+                        <p className="mt-1 text-sm text-slate-400">
+                          {selected.patient?.age != null
+                            ? `${selected.patient.age === 0 && selected.patient.age_months != null
+                              ? `${selected.patient.age_months} months`
+                              : `${selected.patient.age} years`}`
+                            : 'Age not recorded'}
+                          {selected.patient?.gender ? ` · ${selected.patient.gender}` : ''}
+                        </p>
+                      </div>
+                      <button type="button" className="rounded-xl border border-slate-700 px-3 py-2 text-sm text-slate-300 hover:text-white"
+                        onClick={() => setSelected(null)}>Close details</button>
+                    </div>
+                    <dl className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {[
+                        ['Encounter status', selected.status],
+                        ['Arrival', new Date(selected.created_at).toLocaleString()],
+                        ['Acuity', `ESI ${selected.esi_level}`],
+                        ['Specialty', selected.selected_specialty || 'General Emergency'],
+                        ['Assigned clinician', selected.assigned_doctor?.name || 'Awaiting assignment'],
+                        ['Estimated wait', selected.estimated_wait_min == null ? 'Unavailable' : `About ${selected.estimated_wait_min} min`],
+                      ].map(([label, value]) => (
+                        <div key={label} className="rounded-xl border border-slate-800 bg-slate-950 p-3">
+                          <dt className="text-xs text-slate-400">{label}</dt>
+                          <dd className="mt-1 break-words text-sm font-medium text-slate-100">{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <p className="mt-3 text-xs text-slate-500">
+                      Clinical history and notes are available only to the patient’s authorized care team.
+                    </p>
+                  </section>
+                )}
+
+                {historyLoading && ['doctor', 'nurse'].includes(user.role) && (
+                  <section className={cardClass} role="status">Loading the patient chart…</section>
+                )}
+
                 {selected && history && ['doctor', 'nurse', 'patient'].includes(user.role) && (
                   <section className={cardClass}>
                     <div className="flex items-center justify-between border-b border-slate-800/80 pb-4">
@@ -895,7 +1207,7 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                           <FileText className="h-5 w-5 text-cyan-400" />
                           Electronic Health Record: {history.profile?.full_name}
                         </h2>
-                        <p className="text-xs text-slate-400 mt-0.5">
+                        <p className="mt-1 text-sm text-slate-400">
                           Patient {history.patient_number} · Age {history.profile?.age} · Gender{' '}
                           {history.profile?.gender}
                         </p>
@@ -918,19 +1230,82 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                         </h3>
                         <div className="space-y-2">
                           {history.records.map((r: Row) => (
-                            <div key={r.id} className="rounded-xl bg-slate-950 p-3.5 text-xs border border-slate-800">
-                              <span className="font-semibold text-cyan-300 uppercase">{r.type}</span> ·{' '}
-                              <span className="text-slate-400">{r.created_at}</span>
-                              <pre className="mt-1.5 whitespace-pre-wrap font-sans text-slate-200">
-                                {JSON.stringify(r.body, null, 2)}
-                              </pre>
-                            </div>
+                            <article key={r.id} className="rounded-xl border border-slate-800 bg-slate-950 p-4 sm:p-5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                                <span className="rounded-full border border-cyan-900 bg-cyan-950/50 px-3 py-1 text-xs font-semibold text-cyan-200">
+                                  {readableRecordType(r.type)}
+                                </span>
+                                <time className="text-xs text-slate-400">
+                                  {new Date(r.created_at).toLocaleString()}
+                                </time>
+                              </div>
+                              <dl className="mt-3 grid gap-3 sm:grid-cols-2">
+                                {Object.entries(r.body || {}).map(([key, value]) => (
+                                  <div key={key} className="min-w-0 rounded-lg border border-slate-800/80 bg-slate-900/70 p-3">
+                                    <dt className="mb-1 text-xs font-semibold text-slate-400">{recordFieldLabel(key)}</dt>
+                                    <dd className="break-words text-sm leading-relaxed text-slate-100">{recordValue(value)}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                            </article>
                           ))}
                           {!history.records?.length && (
                             <p className="text-xs text-slate-500">No previous progress notes recorded.</p>
                           )}
                         </div>
                       </div>
+
+                      {history.observations?.length > 0 && (
+                        <div>
+                          <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-cyan-400">
+                            Observation history
+                          </h3>
+                          <div className="grid gap-3 lg:grid-cols-2">
+                            {history.observations.map((observation: Row) => (
+                              <article key={observation.id} className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+                                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                                  <time className="text-xs text-slate-400">{new Date(observation.created_at).toLocaleString()}</time>
+                                  {observation.news2 != null && (
+                                    <span className="rounded-full border border-amber-900 bg-amber-950/40 px-2.5 py-1 text-xs text-amber-200">
+                                      NEWS2 {observation.news2}
+                                    </span>
+                                  )}
+                                </div>
+                                {recordValue(observation.vitals)}
+                              </article>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {history.orders?.length > 0 && (
+                        <div>
+                          <h3 className="mb-2 text-xs font-bold uppercase tracking-wider text-cyan-400">
+                            Clinical orders & results
+                          </h3>
+                          <div className="space-y-2">
+                            {history.orders.map((order: Row) => (
+                              <article key={order.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950 p-4">
+                                <div className="min-w-0">
+                                  <p className="font-semibold text-slate-100">
+                                    {order.kind === 'test' ? 'Diagnostic test' : order.kind === 'medication' ? 'Medication' : 'Clinical advice'}
+                                    {' · '}{order.details?.test || order.details?.medicine || order.details?.title || 'Order'}
+                                  </p>
+                                  <p className="mt-1 text-xs text-slate-400">
+                                    {readableRecordType(order.status)} · {new Date(order.created_at).toLocaleString()}
+                                  </p>
+                                </div>
+                                {order.result?.attachment && (
+                                  <button type="button" className="rounded-lg border border-cyan-800 px-3 py-2 text-xs font-semibold text-cyan-200"
+                                    onClick={() => void downloadOrderAttachment(order.id, order.result.attachment.filename)}>
+                                    Download {order.result.attachment.filename}
+                                  </button>
+                                )}
+                              </article>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       <div>
                         <h3 className="text-xs font-bold uppercase tracking-wider text-cyan-400 mb-2">
@@ -940,12 +1315,12 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                           {history.encounters.map((e: Row) => (
                             <div
                               key={e.id}
-                              className="rounded-xl bg-slate-950 p-3 text-xs border border-slate-800 flex justify-between"
+                              className="grid gap-2 rounded-xl border border-slate-800 bg-slate-950 p-3 text-sm sm:grid-cols-[1fr_auto]"
                             >
-                              <span>
-                                {e.created_at} · ESI {e.esi_level} · Status: {e.status}
+                              <span className="text-slate-200">
+                                {new Date(e.created_at).toLocaleString()} · ESI {e.esi_level} · {readableRecordType(e.status)}
                               </span>
-                              <span className="text-slate-400">{e.symptoms?.chief_complaint}</span>
+                              <span className="break-words text-slate-400">{e.symptoms?.chief_complaint || 'Complaint not recorded'}</span>
                             </div>
                           ))}
                         </div>
@@ -969,52 +1344,99 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                         <select
                           className={inputClass}
                           value={orderKind}
-                          onChange={e => setOrderKind(e.target.value)}
+                          onChange={e => {
+                            setOrderKind(e.target.value);
+                            setOrderItems([createOrderItem(e.target.value)]);
+                            setOrderDetails('');
+                          }}
                         >
-                          <option value="test">Diagnostic Lab / Imaging Test</option>
-                          <option value="medication">Medication Prescription</option>
-                          <option value="advice">Clinical Advice / Nursing Orders</option>
+                          <option className="bg-slate-950 text-base" value="test">Diagnostic Lab / Imaging Test</option>
+                          <option className="bg-slate-950 text-base" value="medication">Medication Prescription</option>
+                          <option className="bg-slate-950 text-base" value="advice">Clinical Advice / Nursing Orders</option>
                         </select>
                       </div>
 
-                      {orderKind === 'test' ? (
+                      {orderKind === 'advice' ? (
                         <div>
-                          <label className="text-xs font-semibold text-slate-300 block mb-1">
-                            Common Diagnostic Orders
-                          </label>
-                          <select
-                            className={inputClass}
-                            value={orderTest}
-                            onChange={e => setOrderTest(e.target.value)}
-                          >
-                            <option value="">Select diagnostic test</option>
-                            <option>CBC (Complete Blood Count)</option>
-                            <option>Comprehensive Metabolic Panel (CMP)</option>
-                            <option>Cardiac Troponin I / T</option>
-                            <option>12-Lead Electrocardiogram (ECG)</option>
-                            <option>Chest Radiograph (X-Ray)</option>
-                            <option>Point-of-Care Blood Glucose</option>
-                            <option>Respiratory Viral Panel (RVP)</option>
-                            <option>Urinalysis with Microscopy</option>
-                          </select>
-                        </div>
-                      ) : (
-                        <div>
-                          <label className="text-xs font-semibold text-slate-300 block mb-1">
-                            {orderKind === 'medication' ? 'Medication Name' : 'Advice Directive'}
-                          </label>
+                          <label className="text-xs font-semibold text-slate-300 block mb-1">Advice Directive</label>
                           <input
                             className={inputClass}
-                            value={orderTest}
-                            onChange={e => setOrderTest(e.target.value)}
-                            placeholder={orderKind === 'medication' ? 'e.g. Aspirin 325mg' : 'Directive title'}
+                            value={orderItems[0]?.title || ''}
+                            onChange={event => updateOrderItem(0, 'title', event.target.value)}
+                            placeholder="Directive title"
                           />
+                        </div>
+                      ) : (
+                        <div className="md:col-span-2 space-y-3">
+                          {orderItems.map((item, index) => (
+                            <article key={index} className="grid gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3 sm:grid-cols-2">
+                              <div className={orderKind === 'medication' ? 'sm:col-span-2' : ''}>
+                                <label className="text-xs font-semibold text-slate-300 block mb-1">
+                                  {orderKind === 'test' ? `Test ${index + 1}` : `Medicine ${index + 1}`}
+                                </label>
+                                <input
+                                  className={inputClass}
+                                  list={orderKind === 'test' ? 'common-diagnostic-tests' : undefined}
+                                  value={orderKind === 'test' ? item.test : item.medicine}
+                                  onChange={event => updateOrderItem(index, orderKind === 'test' ? 'test' : 'medicine', event.target.value)}
+                                  placeholder={orderKind === 'test' ? 'Enter a test or choose a common test' : 'Medicine name and strength'}
+                                />
+                              </div>
+                              {orderKind === 'medication' && [
+                                { key: 'dose', label: 'Dose', placeholder: 'e.g. 1 tablet / 500 mg', required: true },
+                                { key: 'route', label: 'Route', placeholder: 'e.g. oral', required: true },
+                                { key: 'frequency', label: 'Frequency', placeholder: 'e.g. twice daily', required: true },
+                                { key: 'duration', label: 'Duration', placeholder: 'e.g. 5 days', required: true },
+                                { key: 'quantity', label: 'Quantity', placeholder: 'e.g. 10', required: false },
+                              ].map(field => (
+                                <div key={field.key}>
+                                  <label className="text-xs font-semibold text-slate-300 block mb-1">{field.label}</label>
+                                  <input
+                                    className={inputClass}
+                                    value={item[field.key] || ''}
+                                    onChange={event => updateOrderItem(index, field.key, event.target.value)}
+                                    placeholder={field.placeholder}
+                                    required={field.required}
+                                  />
+                                </div>
+                              ))}
+                              {orderItems.length > 1 && (
+                                <button
+                                  type="button"
+                                  className="inline-flex items-center gap-1 self-center justify-self-start rounded-lg px-2 py-1 text-xs text-rose-300 hover:bg-rose-950/50"
+                                  onClick={() => removeOrderItem(index)}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" /> Remove item
+                                </button>
+                              )}
+                            </article>
+                          ))}
+                          {orderKind === 'test' && (
+                            <datalist id="common-diagnostic-tests">
+                              <option value="CBC (Complete Blood Count)" />
+                              <option value="Comprehensive Metabolic Panel (CMP)" />
+                              <option value="Cardiac Troponin I / T" />
+                              <option value="12-Lead Electrocardiogram (ECG)" />
+                              <option value="Chest Radiograph (X-Ray)" />
+                              <option value="Point-of-Care Blood Glucose" />
+                              <option value="Respiratory Viral Panel (RVP)" />
+                              <option value="Urinalysis with Microscopy" />
+                            </datalist>
+                          )}
+                          <button
+                            type="button"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-800 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-950/40"
+                            onClick={addOrderItem}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            Add another {orderKind === 'test' ? 'test' : 'medicine'}
+                          </button>
                         </div>
                       )}
 
                       <div className="md:col-span-2">
                         <label className="text-xs font-semibold text-slate-300 block mb-1">
-                          Instructions, Dosage, & Clinical Justification
+                          {orderKind === 'test' ? 'Instructions for all tests' : orderKind === 'medication' ? 'Additional prescription instructions' : 'Clinical instructions'}
                         </label>
                         <textarea
                           className={inputClass}
@@ -1029,19 +1451,40 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                         className={`${btnClass} md:col-span-2`}
                         onClick={() =>
                           run(async () => {
-                            const key = orderKind === 'test' ? 'test' : orderKind === 'medication' ? 'medicine' : 'title';
-                            await apiRequest(`/api/clinic/encounters/${selected.id}/orders`, 'POST', {
-                              kind: orderKind,
-                              encounter_id: selected.id,
-                              details: { [key]: orderTest, instructions: orderDetails },
-                            });
-                            setNotice('Order recorded and dispatched to hospital worklist.');
+                            if (orderKind === 'test' && orderItems.some(item => !item.test?.trim())) {
+                              throw new Error('Enter a name for every test in this order.');
+                            }
+                            if (orderKind === 'medication' && orderItems.some(item =>
+                              ['medicine', 'dose', 'route', 'frequency', 'duration'].some(field => !item[field]?.trim())
+                            )) {
+                              throw new Error('Complete the medicine, dose, route, frequency, and duration for every prescription item.');
+                            }
+                            const submittedCount = orderKind === 'advice' ? 1 : orderItems.length;
+                            if (orderKind === 'advice') {
+                              await apiRequest(`/api/clinic/encounters/${selected.id}/orders`, 'POST', {
+                                kind: orderKind,
+                                encounter_id: selected.id,
+                                details: { title: orderItems[0]?.title, instructions: orderDetails },
+                              });
+                            } else {
+                              await apiRequest(`/api/clinic/encounters/${selected.id}/orders/batch`, 'POST', {
+                                kind: orderKind,
+                                items: orderItems,
+                                instructions: orderDetails,
+                              });
+                            }
+                            setNotice(`${submittedCount} ${orderKind === 'test' ? 'test' : orderKind === 'medication' ? 'medicine' : 'advice order'}${submittedCount === 1 ? '' : 's'} recorded and available to the patient and hospital worklist.`);
+                            setOrderItems([createOrderItem(orderKind)]);
+                            setOrderDetails('');
                             await refresh();
                           })
                         }
                       >
-                        Submit Order
+                        Submit {orderItems.length > 1 ? `${orderItems.length} Items` : 'Order'}
                       </button>
+                      <p className="md:col-span-2 -mt-2 text-xs text-slate-400">
+                        Add multiple tests or medicines to one order batch. Each item remains separately trackable. Once assigned or claimed, order without marking the patient as attended.
+                      </p>
 
                       <div className="md:col-span-2 border-t border-slate-800 pt-4">
                         <label className="text-xs font-semibold text-slate-300 block mb-1">
@@ -1393,6 +1836,42 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                         </code>
                       )}
                     </div>
+                    <div className="mb-4 space-y-2 border-b border-slate-800 pb-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-semibold text-slate-200">Hospital staff &amp; shift hours</h3>
+                        <span className="text-xs text-slate-400">{staffRoster.length} members</span>
+                      </div>
+                      {staffRoster.map(member => (
+                        <article key={member.id} className="grid gap-2 rounded-xl border border-slate-800 bg-slate-950 p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-semibold text-slate-100">{member.full_name}</p>
+                            <p className="mt-0.5 text-xs capitalize text-slate-400">
+                              {member.role.replaceAll('_', ' ')}
+                              {member.specialty ? ` · ${member.specialty}` : ''}
+                              {' · '}{member.membership_status}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className={`rounded-full border px-2.5 py-1 font-semibold ${
+                              member.on_duty
+                                ? member.duty_status === 'on_break'
+                                  ? 'border-amber-800 bg-amber-950/40 text-amber-200'
+                                  : 'border-emerald-800 bg-emerald-950/40 text-emerald-200'
+                                : 'border-slate-700 bg-slate-900 text-slate-400'
+                            }`}>
+                              {member.duty_status === 'on_break' ? 'On break' : member.on_duty ? 'On duty' : 'Off duty'}
+                            </span>
+                            <span className="text-slate-300">{Number(member.hours_worked || 0).toFixed(2)} h worked</span>
+                          </div>
+                        </article>
+                      ))}
+                      {!staffRoster.length && (
+                        <p className="text-xs text-slate-500">No staff memberships are registered for this hospital.</p>
+                      )}
+                      <p className="text-xs text-slate-500">
+                        Hours accrue only while a staff member has an active shift; breaks are excluded.
+                      </p>
+                    </div>
                     <div className="space-y-2.5">
                       {pendingStaff.map(s => (
                         <div
@@ -1516,6 +1995,98 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                 Link hospital
               </button>
             </section>
+            <section className={cardClass}>
+              <h2 className="mb-1 text-xl font-bold text-white">My Prescriptions & Test Orders</h2>
+              <p className="mb-4 text-xs text-slate-400">Items submitted together are grouped into one printable order.</p>
+              <div className="space-y-3">
+                {patientOrderGroups.map(group => {
+                  const groupOrders = group.orders;
+                  const order = groupOrders[0];
+                  const label = order.kind === 'medication' ? 'Medication prescription' : order.kind === 'test' ? 'Diagnostic test order' : 'Clinical advice';
+                  const itemLabel = order.kind === 'medication' ? 'medicine' : order.kind === 'test' ? 'test' : 'item';
+                  return (
+                  <article key={group.id} className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <h3 className="font-semibold text-white">
+                          {label}{groupOrders.length > 1 ? ` · ${groupOrders.length} ${itemLabel}s` : ''}
+                        </h3>
+                        <p className="mt-1 text-xs text-slate-400">
+                          {order.kind} · {Array.from(new Set(groupOrders.map(item => item.status))).join(', ')} · {new Date(order.created_at).toLocaleString()}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-400">Prescribed by {order.prescriber_name || 'Hospital clinician'}</p>
+                        <div className="mt-3 space-y-3">
+                          {groupOrders.map((item, index) => (
+                            <div key={item.id} className="rounded-lg border border-slate-800/80 bg-slate-900/60 p-3">
+                              <h4 className="mb-2 text-sm font-semibold text-cyan-200">
+                                {groupOrders.length > 1 ? `${index + 1}. ` : ''}
+                                {item.details?.medicine || item.details?.test || item.details?.title || label}
+                              </h4>
+                              <dl className="grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+                                {Object.entries(item.details || {}).filter(([key]) => key !== 'bundle_id').map(([key, value]) => (
+                                  <div key={key} className="flex gap-2">
+                                    <dt className="capitalize text-slate-500">{key.replaceAll('_', ' ')}:</dt>
+                                    <dd className="text-slate-200">{String(value || '—')}</dd>
+                                  </div>
+                                ))}
+                              </dl>
+                              {item.result?.attachment && (
+                                <button
+                                  type="button"
+                                  className="mt-3 inline-flex items-center gap-2 rounded-lg border border-cyan-800 px-3 py-2 text-xs font-semibold text-cyan-200 hover:bg-cyan-950/40"
+                                  onClick={() => void downloadOrderAttachment(item.id, item.result.attachment.filename)}
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                  Download {item.result.attachment.filename}
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-700 px-3 py-2 text-xs font-semibold text-cyan-300 hover:bg-cyan-950/50"
+                          onClick={() => {
+                            const blob = new Blob([orderDocument(groupOrders, user.full_name, user.hospital_name || 'Hospital')], { type: 'text/html' });
+                            const url = URL.createObjectURL(blob);
+                            const link = document.createElement('a');
+                            link.href = url;
+                            link.download = `${order.kind}-order-${order.patient_number}.html`;
+                            link.click();
+                            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                          }}
+                        >
+                          <Download className="h-3.5 w-3.5" /> Download
+                        </button>
+                        <button
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-800"
+                          onClick={() => {
+                            const printWindow = window.open('', '_blank');
+                            if (!printWindow) {
+                              setError('Allow pop-ups to print this order.');
+                              return;
+                            }
+                            printWindow.document.open();
+                            printWindow.document.write(orderDocument(groupOrders, user.full_name, user.hospital_name || 'Hospital'));
+                            printWindow.document.close();
+                            window.setTimeout(() => {
+                              printWindow.focus();
+                              printWindow.print();
+                            }, 250);
+                          }}
+                        >
+                          <Printer className="h-3.5 w-3.5" /> Print
+                        </button>
+                      </div>
+                    </div>
+                  </article>
+                  );
+                })}
+                {!orders.length && <p className="text-sm text-slate-500">No prescriptions or test orders have been issued.</p>}
+              </div>
+            </section>
+
             <section className={cardClass}>
               <h2 className="mb-4 text-xl font-bold text-white">Describe Your Emergency Symptoms</h2>
               <div className="grid gap-4 md:grid-cols-2">
@@ -1716,6 +2287,97 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
               </div>
             </section>
           </div>
+        )}
+
+        {['lab', 'pharmacy'].includes(user.role) && (
+          <section className={cardClass}>
+            <h2 className="mb-1 text-xl font-bold text-white">
+              {user.role === 'lab' ? 'Laboratory worklist' : 'Pharmacy prescriptions'}
+            </h2>
+            <p className="mb-4 text-xs text-slate-400">
+              Search by the patient ID or record number. Only the order details needed to complete this work are shown.
+            </p>
+            <form
+              className="mb-4 flex flex-wrap gap-2"
+              onSubmit={event => {
+                event.preventDefault();
+                void run(async () => {
+                  const query = orderPatientSearch.trim();
+                  const path = query
+                    ? `/api/clinic/orders?patient_id=${encodeURIComponent(query)}`
+                    : '/api/clinic/orders';
+                  setOrders(await apiRequest<Row[]>(path));
+                });
+              }}
+            >
+              <input
+                className={`${inputClass} min-w-56 flex-1`}
+                value={orderPatientSearch}
+                onChange={event => setOrderPatientSearch(event.target.value)}
+                placeholder="Patient ID / record number"
+                aria-label="Patient ID or record number"
+              />
+              <button className={btnClass} type="submit">Find orders</button>
+              {orderPatientSearch && (
+                <button
+                  className="rounded-xl border border-slate-700 px-4 py-2.5 text-sm font-semibold text-slate-300"
+                  type="button"
+                  onClick={() => {
+                    setOrderPatientSearch('');
+                    void run(async () => setOrders(await apiRequest<Row[]>('/api/clinic/orders')));
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+            </form>
+            <div className="space-y-3">
+              {workOrders.map(order => (
+                <article key={order.id} className="min-w-0 rounded-xl border border-slate-800 bg-slate-950 p-4 sm:p-5">
+                  <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(260px,0.65fr)]">
+                    <div className="min-w-0">
+                      <h3 className="font-semibold text-white">
+                        {order.details?.medicine || order.details?.test || order.details?.title || 'Clinical order'}
+                      </h3>
+                      <p className="mt-1 text-xs text-slate-400">
+                        Patient ID: {order.patient_number} · Issued {new Date(order.created_at).toLocaleString()}
+                      </p>
+                      <dl className="mt-3 grid gap-x-6 gap-y-1 text-sm sm:grid-cols-2">
+                        {Object.entries(order.details || {}).filter(([key]) => key !== 'bundle_id').map(([key, value]) => (
+                          <div key={key} className="flex min-w-0 flex-wrap gap-2">
+                            <dt className="capitalize text-slate-500">{recordFieldLabel(key)}:</dt>
+                            <dd className="break-words text-slate-200">{String(value || '—')}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                    <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/70 p-3">
+                      <label className="block text-sm font-medium text-slate-200">
+                        Attach {user.role === 'lab' ? 'test report' : 'dispensing receipt'} (optional, max 5 MB)
+                        <input
+                          className="mt-2 block w-full text-sm text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-cyan-800 file:px-3 file:py-2 file:text-sm file:font-semibold file:text-white hover:file:bg-cyan-700"
+                          type="file"
+                          accept=".pdf,.png,.jpg,.jpeg,.txt,.csv,application/pdf,image/png,image/jpeg,text/plain,text/csv"
+                          onChange={event => {
+                            const file = event.target.files?.[0];
+                            setWorkOrderFiles(files => ({ ...files, [order.id]: file }));
+                          }}
+                        />
+                      </label>
+                      {workOrderFiles[order.id] && (
+                        <p className="break-all text-xs text-cyan-200">{workOrderFiles[order.id]?.name}</p>
+                      )}
+                      <button type="button" className={`${btnClass} w-full`}
+                        onClick={() => void completeWorkOrder(order)}>
+                        {user.role === 'lab' ? 'Mark test completed' : 'Mark prescription dispensed'}
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              ))}
+              {!workOrders.length && <p className="text-sm text-slate-500">No pending {user.role === 'lab' ? 'test requests' : 'prescriptions'} found.</p>}
+            </div>
+          </section>
         )}
 
       </main>
