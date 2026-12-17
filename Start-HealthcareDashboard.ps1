@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $backendDir = Join-Path $projectRoot 'backend'
 $frontendDir = Join-Path $projectRoot 'frontend'
-$expectedVersion = '2.1.1'
+$expectedVersion = '2.1.2'
 
 function Show-LaunchError([string] $message) {
     Add-Type -AssemblyName PresentationFramework
@@ -70,7 +70,16 @@ if (-not $ready) {
     }
 
     $frontendIndex = Join-Path $frontendDir 'dist\index.html'
-    if (-not (Test-Path -LiteralPath $frontendIndex)) {
+    $frontendNeedsBuild = -not (Test-Path -LiteralPath $frontendIndex)
+    if (-not $frontendNeedsBuild) {
+        $builtAt = (Get-Item -LiteralPath $frontendIndex).LastWriteTimeUtc
+        $newestSource = Get-ChildItem -LiteralPath (Join-Path $frontendDir 'src') -Recurse -File |
+            Sort-Object LastWriteTimeUtc -Descending |
+            Select-Object -First 1
+        $frontendNeedsBuild = $newestSource -and $newestSource.LastWriteTimeUtc -gt $builtAt
+    }
+
+    if ($frontendNeedsBuild) {
         $npm = Get-Command npm -ErrorAction SilentlyContinue
         if (-not $npm) {
             Show-LaunchError 'The frontend build is missing and Node.js/npm was not found. Install Node.js, then run npm install and npm run build once in the frontend folder.'

@@ -37,7 +37,7 @@ const createOrderItem = (kind: string): Row =>
       : { test: '' };
 
 const inputClass =
-  'w-full rounded-xl border border-slate-700/80 bg-slate-950 px-3.5 py-2.5 text-sm sm:text-base text-white placeholder:text-slate-600 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 transition';
+  'w-full rounded-xl border border-slate-700/80 bg-slate-950 px-3.5 py-2.5 text-base text-white placeholder:text-slate-600 focus:outline-none focus:border-cyan-500 focus:ring-1 focus:ring-cyan-500 transition';
 const btnClass =
   'rounded-xl bg-cyan-700 hover:bg-cyan-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50 transition shadow-sm';
 const cardClass = 'rounded-2xl border border-slate-800 bg-slate-900/95 p-5 sm:p-6 shadow-xl backdrop-blur-sm';
@@ -582,7 +582,7 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                 <span>Hospital</span>
                 <select
                   aria-label="Select hospital"
-                  className="max-w-56 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-sm text-white"
+                  className="max-w-56 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-base text-white"
                   value={user.hospital_id || ''}
                   onChange={event => {
                     void onSwitchHospital(event.target.value).catch(reason => {
@@ -1338,7 +1338,7 @@ export const RoleWorkspace: React.FC<Props> = ({ user, onLogout, onSwitchHospita
                     </h2>
                     <div className="grid gap-4 md:grid-cols-2">
                       <div>
-                        <label className="text-xs font-semibold text-slate-300 block mb-1">
+                        <label className="text-sm font-semibold text-slate-300 block mb-1">
                           Order Category
                         </label>
                         <select

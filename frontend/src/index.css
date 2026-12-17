@@ -15,6 +15,11 @@
     overflow-x: hidden;
   }
 
+  select,
+  option {
+    font-size: 1rem;
+  }
+
   #root {
     @apply min-h-screen w-full flex flex-col flex-1;
   }

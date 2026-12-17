@@ -59,7 +59,7 @@ app = FastAPI(
     description=(
         "Local demonstration workspace for authenticated patient intake, role-scoped clinical records, orders, queue management, and audited operational workflows. Not clinically validated for autonomous care."
     ),
-    version="2.1.0",
+    version="2.1.2",
     lifespan=lifespan,
 )
 
@@ -137,7 +137,7 @@ def dashboard_view():
 def api_info():
     return {
         "system": "AI Patient Queue & Resource Optimization System",
-        "workspace_version": "2.1.1",
+        "workspace_version": "2.1.2",
         "hospital": "St. Jude Metropolitan Trauma & Emergency Center",
         "status": "ONLINE",
         "docs_url": "/docs",

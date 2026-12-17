@@ -36,7 +36,7 @@ type HospitalOption = { id: string; name: string; slug: string };
 type Mode = 'signin' | 'signup' | 'setup-admin' | 'accept-invitation';
 
 const fieldClass =
-  'w-full rounded-xl border border-slate-700/80 bg-slate-950 px-4 py-3 text-sm sm:text-base text-white placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none focus:ring-1 focus:ring-cyan-500 transition';
+  'w-full rounded-xl border border-slate-700/80 bg-slate-950 px-4 py-3 text-base text-white placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none focus:ring-1 focus:ring-cyan-500 transition';
 const labelClass = 'block text-sm font-medium text-slate-300 mb-1.5';
 
 export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
@@ -175,17 +175,17 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
   const hospitalAdminRequest = mode === 'signup' && role === 'hospital_admin';
 
   return (
-    <main className="relative flex min-h-screen w-full flex-col justify-between overflow-x-hidden bg-slate-950 px-4 py-8 sm:px-6 lg:px-12 text-slate-100">
+    <main className="relative flex min-h-screen w-full min-w-0 flex-col justify-between overflow-x-hidden bg-slate-950 px-4 py-8 sm:px-6 lg:px-12 text-slate-100">
       {/* Ambient background accents */}
       <div className="pointer-events-none absolute -top-24 left-1/4 h-96 w-96 rounded-full bg-cyan-600/10 blur-3xl" />
       <div className="pointer-events-none absolute -bottom-24 right-1/4 h-96 w-96 rounded-full bg-blue-600/10 blur-3xl" />
 
       {/* Main Responsive Container */}
-      <div className="my-auto mx-auto w-full max-w-6xl py-4 sm:py-8">
-        <div className="grid grid-cols-1 items-center gap-8 lg:grid-cols-12 lg:gap-12">
+      <div className="my-auto mx-auto w-full min-w-0 max-w-6xl py-4 sm:py-8">
+        <div className="grid min-w-0 grid-cols-1 items-center gap-8 xl:grid-cols-12 xl:gap-12">
           
           {/* Left Hero & System Overview Column */}
-          <section className="lg:col-span-5 space-y-6">
+          <section className="min-w-0 space-y-6 xl:col-span-5">
             <div className="flex items-center gap-3">
               <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-tr from-cyan-600 to-blue-500 text-white shadow-lg shadow-cyan-500/25">
                 <Activity className="h-7 w-7" />
@@ -267,8 +267,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({ onSignedIn }) => {
           </section>
 
           {/* Right Authentication Form Column */}
-          <section className="lg:col-span-7">
-            <div className="w-full rounded-2xl sm:rounded-3xl border border-slate-800 bg-slate-900/90 p-6 sm:p-8 lg:p-10 shadow-2xl backdrop-blur-md">
+          <section className="min-w-0 xl:col-span-7">
+            <div className="w-full min-w-0 rounded-2xl sm:rounded-3xl border border-slate-800 bg-slate-900/90 p-6 sm:p-8 xl:p-10 shadow-2xl backdrop-blur-md">
               
               {/* Header & Mode Switcher */}
               <div className="mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800/80 pb-5">
